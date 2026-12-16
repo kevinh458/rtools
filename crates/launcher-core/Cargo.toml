@@ -1,0 +1,15 @@
+[package]
+name = "launcher-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cpui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pinyin.workspace = true
+notify.workspace = true
+ureq.workspace = true
+sha2.workspace = true
+chrono.workspace = true
+windows-sys.workspace = true

@@ -1,0 +1,16 @@
+{
+  "registry_name": "CPUI Tools 官方/个人免费插件源示例",
+  "plugins": [
+    {
+      "id": "demo-uuid-gen",
+      "name": "UUID 生成器（示例远程插件）",
+      "version": "1.0.0",
+      "description": "演示通过 GitHub Releases + jsDelivr 免费远程下载安装的纯 Rust 插件",
+      "author": "your-name",
+      "keywords": ["uuid", "guid", "随机id"],
+      "download_url": "https://github.com/YOUR_GITHUB_USER/cpui-tools-plugins/releases/download/v1.0.0/demo-uuid-gen.exe",
+      "sha256": "",
+      "size_kb": 420
+    }
+  ]
+}

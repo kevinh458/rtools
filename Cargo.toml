@@ -1,0 +1,55 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/launcher-core",
+    "crates/plugin-pulse-search",
+    "crates/plugin-remote-desktop",
+    "crates/plugin-json-editor",
+    "crates/plugin-screen-recorder",
+    "crates/plugin-hosts",
+    "crates/plugin-kill-process",
+    "crates/launcher-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+cpui = "0.3.0"
+cpui-desktop = "0.3.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+pinyin = "0.10"
+notify = "7"
+sysinfo = "0.33"
+ureq = { version = "2", features = ["json"] }
+sha2 = "0.10"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
+    "Win32_UI_Shell",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+] }
+launcher-core = { path = "crates/launcher-core" }
+plugin-pulse-search = { path = "crates/plugin-pulse-search" }
+plugin-remote-desktop = { path = "crates/plugin-remote-desktop" }
+plugin-json-editor = { path = "crates/plugin-json-editor" }
+plugin-screen-recorder = { path = "crates/plugin-screen-recorder" }
+plugin-hosts = { path = "crates/plugin-hosts" }
+plugin-kill-process = { path = "crates/plugin-kill-process" }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

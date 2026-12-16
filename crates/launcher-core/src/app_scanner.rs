@@ -1,0 +1,484 @@
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::fuzzy::SearchTokens;
+use crate::win_util::{self, CREATE_NO_WINDOW};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppKind {
+    System,
+    StartMenu,
+    Uwp,
+    Custom,
+}
+
+impl AppKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            AppKind::System => "系统工具",
+            AppKind::StartMenu => "应用程序",
+            AppKind::Uwp => "系统应用",
+            AppKind::Custom => "自定义",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LaunchTarget {
+    /// Executable path or `.lnk` file opened with ShellExecute.
+    ShellPath(String),
+    /// Executable + fixed arguments.
+    Command { exe: String, args: Vec<String> },
+    /// UWP / Windows Start App `AppUserModelID`.
+    UwpAppId(String),
+    /// Windows URI such as `ms-settings:network-wifi`.
+    Uri(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+    pub subtitle: String,
+    pub kind: AppKind,
+    pub target: LaunchTarget,
+    pub tokens: SearchTokens,
+}
+
+impl AppEntry {
+    pub fn launch(&self) -> Result<(), String> {
+        match &self.target {
+            LaunchTarget::ShellPath(p) => win_util::shell_open(p),
+            LaunchTarget::Command { exe, args } => {
+                let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                win_util::spawn_detached(exe, &refs)
+            }
+            LaunchTarget::UwpAppId(app_id) => win_util::open_uwp_app(app_id),
+            LaunchTarget::Uri(uri) => win_util::shell_open(uri),
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct UsageStats {
+    counts: HashMap<String, u32>,
+}
+
+/// Manages the indexed list of system apps, Start Menu apps, and UWP apps,
+/// with automatic filesystem watching + periodic refresh when apps are added/removed.
+pub struct AppIndex {
+    entries: Arc<Mutex<Vec<AppEntry>>>,
+    usage: UsageStats,
+    dirty_flag: Arc<Mutex<bool>>,
+    _watcher: Option<RecommendedWatcher>,
+    last_refresh: Arc<Mutex<Instant>>,
+    scanning: Arc<Mutex<bool>>,
+}
+
+impl AppIndex {
+    pub fn new() -> Self {
+        let entries = Arc::new(Mutex::new(builtin_system_apps()));
+        let dirty_flag = Arc::new(Mutex::new(false));
+        let last_refresh = Arc::new(Mutex::new(Instant::now()));
+        let scanning = Arc::new(Mutex::new(false));
+        let usage: UsageStats = crate::load_json("app_usage.json");
+
+        // Watch Start Menu folders so newly installed apps are auto-detected.
+        let watcher_dirty = Arc::clone(&dirty_flag);
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if res.is_ok()
+                && let Ok(mut flag) = watcher_dirty.lock()
+            {
+                *flag = true;
+            }
+        })
+        .ok();
+
+        if let Some(ref mut w) = watcher {
+            for dir in start_menu_dirs() {
+                if dir.exists() {
+                    let _ = w.watch(&dir, RecursiveMode::Recursive);
+                }
+            }
+        }
+
+        let index = Self {
+            entries,
+            usage,
+            dirty_flag,
+            _watcher: watcher,
+            last_refresh,
+            scanning,
+        };
+        index.trigger_rescan(None);
+        index
+    }
+
+    /// Triggers an asynchronous full rescan of Start Menu, UWP/Store apps, and System tools.
+    pub fn trigger_rescan(&self, waker: Option<cpui::Waker>) {
+        if let Ok(mut s) = self.scanning.lock() {
+            if *s {
+                return;
+            }
+            *s = true;
+        }
+        let entries = Arc::clone(&self.entries);
+        let last_refresh = Arc::clone(&self.last_refresh);
+        let scanning = Arc::clone(&self.scanning);
+        let dirty_flag = Arc::clone(&self.dirty_flag);
+
+        std::thread::spawn(move || {
+            let scanned = scan_all_apps();
+            if let Ok(mut guard) = entries.lock() {
+                *guard = scanned;
+            }
+            if let Ok(mut t) = last_refresh.lock() {
+                *t = Instant::now();
+            }
+            if let Ok(mut d) = dirty_flag.lock() {
+                *d = false;
+            }
+            if let Ok(mut s) = scanning.lock() {
+                *s = false;
+            }
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
+    /// Checks whether watched folders changed or the periodic refresh interval elapsed.
+    pub fn poll_auto_refresh(&self, waker: Option<cpui::Waker>) {
+        let should_scan = {
+            let dirty = self.dirty_flag.lock().map(|g| *g).unwrap_or(false);
+            let elapsed = self
+                .last_refresh
+                .lock()
+                .map(|t| t.elapsed())
+                .unwrap_or(Duration::ZERO);
+            // Debounce watcher bursts (wait >= 3s) or do a periodic 90s check for UWP/Store app installs.
+            (dirty && elapsed >= Duration::from_secs(3)) || elapsed >= Duration::from_secs(90)
+        };
+        if should_scan {
+            self.trigger_rescan(waker);
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn is_scanning(&self) -> bool {
+        self.scanning.lock().map(|g| *g).unwrap_or(false)
+    }
+
+    pub fn record_launch(&mut self, id: &str) {
+        *self.usage.counts.entry(id.to_string()).or_insert(0) += 1;
+        let _ = crate::save_json("app_usage.json", &self.usage);
+    }
+
+    /// Searches indexed applications by Chinese name, Pinyin full/initials, English name, or aliases.
+    pub fn search(&self, query: &str, limit: usize) -> Vec<(AppEntry, i32)> {
+        let guard = match self.entries.lock() {
+            Ok(g) => g,
+            Err(_) => return Vec::new(),
+        };
+        let q = query.trim();
+        let mut results: Vec<(AppEntry, i32)> = Vec::new();
+        for entry in guard.iter() {
+            if let Some(base) = entry.tokens.score(q) {
+                let freq = self.usage.counts.get(&entry.id).copied().unwrap_or(0) as i32;
+                let boost = (freq * 18).min(220);
+                // When query is empty, show only most-used apps + core system tools
+                if q.is_empty() && freq == 0 && entry.kind != AppKind::System {
+                    continue;
+                }
+                results.push((entry.clone(), base + boost));
+            }
+        }
+        results.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+        results.truncate(limit);
+        results
+    }
+}
+
+impl Default for AppIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn start_menu_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        dirs.push(PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(progdata) = std::env::var_os("ProgramData") {
+        dirs.push(PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Some(desktop) = std::env::var_os("USERPROFILE") {
+        dirs.push(PathBuf::from(desktop).join("Desktop"));
+    }
+    dirs
+}
+
+fn scan_all_apps() -> Vec<AppEntry> {
+    let mut all = builtin_system_apps();
+    let mut seen_names: HashSet<String> = all.iter().map(|a| a.name.to_lowercase()).collect();
+
+    // 1. Start Menu & Desktop shortcuts (.lnk / .url / .appref-ms)
+    for dir in start_menu_dirs() {
+        if dir.exists() {
+            scan_shortcuts_recursive(&dir, &mut all, &mut seen_names, 0);
+        }
+    }
+
+    // 2. UWP / Microsoft Store / Windows Start Apps via PowerShell Get-StartApps
+    // Automatically discovers newly installed Store apps & Windows built-in apps!
+    for uwp in scan_uwp_start_apps() {
+        let key = uwp.name.to_lowercase();
+        if !seen_names.contains(&key) {
+            seen_names.insert(key);
+            all.push(uwp);
+        }
+    }
+
+    all
+}
+
+fn scan_shortcuts_recursive(
+    dir: &Path,
+    out: &mut Vec<AppEntry>,
+    seen: &mut HashSet<String>,
+    depth: usize,
+) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_shortcuts_recursive(&path, out, seen, depth + 1);
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "lnk" | "appref-ms" | "exe") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower_stem = stem.to_lowercase();
+        if lower_stem.contains("uninstall")
+            || lower_stem.contains("卸载")
+            || lower_stem.contains("readme")
+            || lower_stem.contains("help")
+            || lower_stem.contains("manual")
+        {
+            continue;
+        }
+        if seen.contains(&lower_stem) {
+            continue;
+        }
+        seen.insert(lower_stem);
+
+        let full_path = path.to_string_lossy().into_owned();
+        let parent_name = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let mut aliases = Vec::new();
+        if !parent_name.is_empty() && parent_name != "Programs" && parent_name != "Desktop" {
+            aliases.push(parent_name.clone());
+        }
+        add_common_app_aliases(stem, &mut aliases);
+
+        out.push(AppEntry {
+            id: format!("lnk:{full_path}"),
+            name: stem.to_string(),
+            subtitle: full_path.clone(),
+            kind: AppKind::StartMenu,
+            target: LaunchTarget::ShellPath(full_path),
+            tokens: SearchTokens::new(stem, &aliases),
+        });
+    }
+}
+
+#[derive(Deserialize)]
+struct StartAppJson {
+    #[serde(rename = "Name")]
+    name: Option<String>,
+    #[serde(rename = "AppID")]
+    app_id: Option<String>,
+}
+
+fn scan_uwp_start_apps() -> Vec<AppEntry> {
+    let output = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-StartApps | Select-Object Name,AppID | ConvertTo-Json -Compress",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
+
+    let Ok(out) = output else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let items: Vec<StartAppJson> = if trimmed.starts_with('[') {
+        serde_json::from_str(trimmed).unwrap_or_default()
+    } else {
+        serde_json::from_str::<StartAppJson>(trimmed)
+            .map(|x| vec![x])
+            .unwrap_or_default()
+    };
+
+    let mut result = Vec::with_capacity(items.len());
+    for item in items {
+        let (Some(name), Some(app_id)) = (item.name, item.app_id) else {
+            continue;
+        };
+        let name = name.trim().to_string();
+        let app_id = app_id.trim().to_string();
+        if name.is_empty() || app_id.is_empty() {
+            continue;
+        }
+        let lower = name.to_lowercase();
+        if lower.contains("uninstall") || lower.contains("卸载") {
+            continue;
+        }
+        let mut aliases = vec![app_id.clone()];
+        add_common_app_aliases(&name, &mut aliases);
+        result.push(AppEntry {
+            id: format!("uwp:{app_id}"),
+            name: name.clone(),
+            subtitle: format!("Windows 应用 · {app_id}"),
+            kind: AppKind::Uwp,
+            target: LaunchTarget::UwpAppId(app_id),
+            tokens: SearchTokens::new(&name, &aliases),
+        });
+    }
+    result
+}
+
+fn add_common_app_aliases(name: &str, aliases: &mut Vec<String>) {
+    let lower = name.to_lowercase();
+    let extra: &[&str] = if lower.contains("visual studio code") || lower == "code" {
+        &["vscode", "code", "vsc"]
+    } else if lower.contains("wechat") || lower.contains("微信") {
+        &["wx", "wechat", "weixin"]
+    } else if lower.contains("chrome") {
+        &["chrome", "google", "浏览器"]
+    } else if lower.contains("edge") {
+        &["edge", "浏览器"]
+    } else if lower.contains("dingtalk") || lower.contains("钉钉") {
+        &["dd", "dingtalk", "dingding"]
+    } else if lower.contains("feishu") || lower.contains("飞书") {
+        &["fs", "feishu", "lark"]
+    } else if lower.contains("weixin") || lower.contains("企业微信") {
+        &["qywx", "wecom", "wxwork"]
+    } else if lower.contains("idea") {
+        &["idea", "intellij", "java"]
+    } else if lower.contains("navicat") {
+        &["navicat", "db", "sql"]
+    } else if lower.contains("postman") {
+        &["postman", "api"]
+    } else if lower.contains("apifox") {
+        &["apifox", "api"]
+    } else {
+        &[]
+    };
+    for &a in extra {
+        aliases.push(a.to_string());
+    }
+}
+
+/// Rich built-in Windows system tools & settings (always available immediately on startup).
+fn builtin_system_apps() -> Vec<AppEntry> {
+    let specs: &[(&str, &str, &[&str], &str)] = &[
+        ("计算器", "Windows 计算器 (calc)", &["calc", "jsq", "calculator"], "exe:calc.exe"),
+        ("记事本", "Windows 记事本 (notepad)", &["notepad", "jsb", "txt"], "exe:notepad.exe"),
+        ("画图", "Windows 画图 (mspaint)", &["mspaint", "paint", "ht"], "exe:mspaint.exe"),
+        ("截图工具", "Windows 截图工具", &["snip", "screenshot", "jt", "jietu"], "uri:ms-screenclip:"),
+        ("任务管理器", "Task Manager (taskmgr)", &["taskmgr", "rwglq", "process"], "exe:taskmgr.exe"),
+        ("命令提示符", "Command Prompt (cmd)", &["cmd", "terminal", "mltsf"], "exe:cmd.exe"),
+        ("PowerShell", "Windows PowerShell", &["powershell", "ps1", "shell"], "exe:powershell.exe"),
+        ("Windows 终端", "Windows Terminal (wt)", &["wt", "terminal", "zd"], "exe:wt.exe"),
+        ("远程桌面连接", "mstsc.exe", &["mstsc", "rdp", "yc"], "exe:mstsc.exe"),
+        ("注册表编辑器", "Registry Editor (regedit)", &["regedit", "zcb"], "exe:regedit.exe"),
+        ("控制面板", "Control Panel (control)", &["control", "kzmb"], "exe:control.exe"),
+        ("系统服务", "Services (services.msc)", &["services", "services.msc", "fw"], "shell:services.msc"),
+        ("设备管理器", "Device Manager (devmgmt.msc)", &["devmgmt", "sbglq", "device"], "shell:devmgmt.msc"),
+        ("磁盘管理", "Disk Management (diskmgmt.msc)", &["diskmgmt", "cpgl", "disk"], "shell:diskmgmt.msc"),
+        ("事件查看器", "Event Viewer (eventvwr.msc)", &["eventvwr", "sjckq"], "shell:eventvwr.msc"),
+        ("资源监视器", "Resource Monitor (resmon)", &["resmon", "zyjsq"], "exe:resmon.exe"),
+        ("系统信息", "System Information (msinfo32)", &["msinfo32", "xtxx", "sysinfo"], "exe:msinfo32.exe"),
+        ("环境变量", "编辑系统环境变量", &["env", "hjbl", "path", "sysdm"], "cmd:rundll32.exe|sysdm.cpl,EditEnvironmentVariables"),
+        ("文件资源管理器", "Windows Explorer", &["explorer", "zyglq", "folder"], "exe:explorer.exe"),
+        ("Windows 设置", "系统设置主页", &["settings", "sz", "setting"], "uri:ms-settings:"),
+        ("网络与 Wi-Fi 设置", "ms-settings:network", &["wifi", "network", "wl"], "uri:ms-settings:network"),
+        ("蓝牙与设备设置", "ms-settings:bluetooth", &["bluetooth", "ly", "bt"], "uri:ms-settings:bluetooth"),
+        ("声音设置", "ms-settings:sound", &["sound", "audio", "sy"], "uri:ms-settings:sound"),
+        ("显示设置", "ms-settings:display", &["display", "screen", "xs"], "uri:ms-settings:display"),
+        ("已安装的应用", "卸载/管理应用", &["apps", "uninstall", "yygl"], "uri:ms-settings:appsfeatures"),
+        ("Windows 更新", "ms-settings:windowsupdate", &["update", "gx", "winupdate"], "uri:ms-settings:windowsupdate"),
+        ("启动项管理", "开机自启动应用", &["startup", "qdx", "autostart"], "uri:ms-settings:startupapps"),
+    ];
+
+    specs
+        .iter()
+        .map(|(name, sub, kws, spec)| {
+            let target = if let Some(exe) = spec.strip_prefix("exe:") {
+                LaunchTarget::Command {
+                    exe: exe.to_string(),
+                    args: Vec::new(),
+                }
+            } else if let Some(uri) = spec.strip_prefix("uri:") {
+                LaunchTarget::Uri(uri.to_string())
+            } else if let Some(rest) = spec.strip_prefix("cmd:") {
+                let mut parts = rest.split('|');
+                let exe = parts.next().unwrap_or("").to_string();
+                let args = parts.map(|s| s.to_string()).collect();
+                LaunchTarget::Command { exe, args }
+            } else {
+                let p = spec.strip_prefix("shell:").unwrap_or(spec);
+                LaunchTarget::ShellPath(p.to_string())
+            };
+
+            let aliases: Vec<String> = kws.iter().map(|s| (*s).to_string()).collect();
+            AppEntry {
+                id: format!("sys:{name}"),
+                name: (*name).to_string(),
+                subtitle: (*sub).to_string(),
+                kind: AppKind::System,
+                target,
+                tokens: SearchTokens::new(name, &aliases),
+            }
+        })
+        .collect()
+}

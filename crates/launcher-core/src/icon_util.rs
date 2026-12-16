@@ -1,0 +1,730 @@
+use cpui::Bitmap;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, SelectObject,
+};
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+use windows_sys::Win32::UI::Shell::{
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SMALLICON,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHParseDisplayName,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+
+/// Global thread-safe cache of extracted Windows icons & bespoke plugin icons.
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Bitmap>>>> = OnceLock::new();
+
+const PULSE_LOGO_PNG: &[u8] = include_bytes!("../assets/pulse-search.png");
+
+fn cache() -> &'static Mutex<HashMap<String, Option<Bitmap>>> {
+    ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_com_init() {
+    thread_local! {
+        static COM_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    COM_INIT.with(|init| {
+        if !init.get() {
+            unsafe {
+                CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+            }
+            init.set(true);
+        }
+    });
+}
+
+/// Extracts the real Windows shell icon for an existing `.lnk` / `.exe` / `.msc` / file / folder path.
+pub fn get_path_icon(path: &str) -> Option<Bitmap> {
+    if path.is_empty() {
+        return None;
+    }
+    let key = format!("path:{path}");
+    if let Ok(g) = cache().lock()
+        && let Some(cached) = g.get(&key)
+    {
+        return cached.clone();
+    }
+
+    ensure_com_init();
+    let bmp = extract_shell_icon(path, 0, SHGFI_ICON | SHGFI_LARGEICON);
+    if let Ok(mut g) = cache().lock() {
+        if g.len() > 1000 {
+            g.clear();
+        }
+        g.insert(key, bmp.clone());
+    }
+    bmp
+}
+
+/// Extracts the real native Windows icon for ANY UWP / Microsoft Store / Windows Start App
+/// via `SHParseDisplayName("shell:AppsFolder\\<AppID>")` + `SHGetFileInfoW(SHGFI_PIDL)`.
+pub fn get_uwp_app_icon(app_id: &str) -> Option<Bitmap> {
+    if app_id.is_empty() {
+        return None;
+    }
+    let key = format!("uwp:{app_id}");
+    if let Ok(g) = cache().lock()
+        && let Some(cached) = g.get(&key)
+    {
+        return cached.clone();
+    }
+
+    ensure_com_init();
+    let shell_uri = format!("shell:AppsFolder\\{app_id}");
+    let wide: Vec<u16> = OsStr::new(&shell_uri)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut pidl = std::ptr::null_mut();
+    let hr = unsafe {
+        SHParseDisplayName(
+            wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut pidl,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    let bmp = if hr == 0 && !pidl.is_null() {
+        let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+        let res = unsafe {
+            SHGetFileInfoW(
+                pidl as *const u16,
+                0,
+                &mut info,
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        unsafe {
+            CoTaskMemFree(pidl as *const _);
+        }
+        if res != 0 && !info.hIcon.is_null() {
+            let b = hicon_to_bitmap(info.hIcon);
+            unsafe {
+                DestroyIcon(info.hIcon);
+            }
+            b
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Ok(mut g) = cache().lock() {
+        if g.len() > 1000 {
+            g.clear();
+        }
+        g.insert(key, bmp.clone());
+    }
+    bmp
+}
+
+/// Extracts a real native icon for built-in Windows system commands/settings.
+pub fn get_system_app_icon(exe_or_uri: &str) -> Option<Bitmap> {
+    if exe_or_uri.starts_with("ms-settings:") {
+        return get_uwp_app_icon(
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel",
+        );
+    }
+    if exe_or_uri.starts_with("ms-screenclip:") {
+        return get_uwp_app_icon("Microsoft.ScreenSketch_8wekyb3d8bbwe!App");
+    }
+    if exe_or_uri.eq_ignore_ascii_case("wt.exe") {
+        if let Some(b) = get_uwp_app_icon("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App") {
+            return Some(b);
+        }
+    }
+    if exe_or_uri.eq_ignore_ascii_case("calc.exe") {
+        if let Some(b) = get_uwp_app_icon("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App") {
+            return Some(b);
+        }
+    }
+    if exe_or_uri.eq_ignore_ascii_case("mspaint.exe") {
+        if let Some(b) = get_uwp_app_icon("Microsoft.Paint_8wekyb3d8bbwe!App") {
+            return Some(b);
+        }
+    }
+    if exe_or_uri.eq_ignore_ascii_case("notepad.exe") {
+        if let Some(b) = get_uwp_app_icon("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App") {
+            return Some(b);
+        }
+    }
+
+    let candidates = [
+        format!(r"C:\Windows\System32\{exe_or_uri}"),
+        format!(r"C:\Windows\{exe_or_uri}"),
+        format!(r"C:\Windows\System32\WindowsPowerShell\v1.0\{exe_or_uri}"),
+    ];
+    for c in candidates {
+        if Path::new(&c).exists()
+            && let Some(bmp) = get_path_icon(&c)
+        {
+            return Some(bmp);
+        }
+    }
+    None
+}
+
+/// Fast icon extraction for file search results (real icons for `.exe`/`.lnk`, extension-cached for others).
+pub fn get_file_icon_fast(path: &str, is_dir: bool) -> Option<Bitmap> {
+    if is_dir {
+        let key = "ext:__dir__".to_string();
+        if let Ok(g) = cache().lock()
+            && let Some(cached) = g.get(&key)
+        {
+            return cached.clone();
+        }
+        ensure_com_init();
+        let bmp = extract_shell_icon(
+            "folder",
+            FILE_ATTRIBUTE_DIRECTORY,
+            SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if let Ok(mut g) = cache().lock() {
+            g.insert(key, bmp.clone());
+        }
+        return bmp;
+    }
+
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if matches!(ext.as_str(), "exe" | "lnk" | "ico" | "msc" | "cpl") {
+        return get_path_icon(path);
+    }
+
+    let key = format!("ext:.{ext}");
+    if let Ok(g) = cache().lock()
+        && let Some(cached) = g.get(&key)
+    {
+        return cached.clone();
+    }
+    ensure_com_init();
+    let dummy = if ext.is_empty() {
+        "file".to_string()
+    } else {
+        format!("file.{ext}")
+    };
+    let bmp = extract_shell_icon(
+        &dummy,
+        FILE_ATTRIBUTE_NORMAL,
+        SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES,
+    );
+    if let Ok(mut g) = cache().lock() {
+        if g.len() > 1000 {
+            g.clear();
+        }
+        g.insert(key, bmp.clone());
+    }
+    bmp
+}
+
+/// Returns a bespoke, high-DPI, transparent-background icon `Bitmap` for each plugin or action.
+pub fn get_plugin_bitmap(plugin_id: &str) -> Bitmap {
+    let key = format!("plugin:{plugin_id}");
+    if let Ok(g) = cache().lock()
+        && let Some(Some(bmp)) = g.get(&key)
+    {
+        return bmp.clone();
+    }
+
+    let bmp = match plugin_id {
+        "pulse-search" => Bitmap::from_png(PULSE_LOGO_PNG)
+            .unwrap_or_else(|_| Bitmap::from_rgba(64, 64, render_magnifier_icon(64)).unwrap()),
+        "remote-desktop" => Bitmap::from_rgba(64, 64, render_remote_monitor_icon(64)).unwrap(),
+        "json-editor" => Bitmap::from_rgba(64, 64, render_json_braces_icon(64)).unwrap(),
+        "screen-recorder" => Bitmap::from_rgba(64, 64, render_camera_rec_icon(64)).unwrap(),
+        "hosts-switcher" => Bitmap::from_rgba(64, 64, render_hosts_globe_icon(64)).unwrap(),
+        "kill-process" => Bitmap::from_rgba(64, 64, render_kill_process_icon(64)).unwrap(),
+        "store" => Bitmap::from_rgba(64, 64, render_store_cube_icon(64)).unwrap(),
+        "rescan" => Bitmap::from_rgba(64, 64, render_refresh_icon(64)).unwrap(),
+        _ => Bitmap::from_rgba(64, 64, render_store_cube_icon(64)).unwrap(),
+    };
+
+    if let Ok(mut g) = cache().lock() {
+        g.insert(key, Some(bmp.clone()));
+    }
+    bmp
+}
+
+/// Generates the bold transparent-background **RTools** brand icon (`>=90%` subject scale, no outer plate!).
+pub fn generate_rtools_bitmap(size: u32) -> Bitmap {
+    let rgba = render_rtools_rgba(size);
+    Bitmap::from_rgba(size, size, rgba).expect("valid RTools bitmap")
+}
+
+// ---------------------------------------------------------------------------
+// Bespoke Transparent-Background High-Craft Vector-Rasterized Icons
+// (Following app-icon-design: transparent canvas, >=88% subject scale, bold silhouettes)
+// ---------------------------------------------------------------------------
+
+fn sample_icon<F>(size: u32, shader: F) -> Vec<u8>
+where
+    F: Fn(f32, f32) -> Option<(f32, f32, f32, f32)>,
+{
+    let s = size as f32;
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut a = 0.0f32;
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let nx = (x as f32 + (sx as f32 + 0.5) * 0.5) / s;
+                    let ny = (y as f32 + (sy as f32 + 0.5) * 0.5) / s;
+                    if let Some((cr, cg, cb, ca)) = shader(nx, ny) {
+                        r += cr * ca;
+                        g += cg * ca;
+                        b += cb * ca;
+                        a += ca;
+                    }
+                }
+            }
+            let idx = ((y * size + x) * 4) as usize;
+            if a > 0.001 {
+                out[idx] = (r / a).round().clamp(0.0, 255.0) as u8;
+                out[idx + 1] = (g / a).round().clamp(0.0, 255.0) as u8;
+                out[idx + 2] = (b / a).round().clamp(0.0, 255.0) as u8;
+                out[idx + 3] = ((a / 4.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Bold sculpted two-tone "R" + dynamic speed slash on transparent canvas (90%+ fill).
+pub fn render_rtools_rgba(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        // Bold geometric 'R' filling [0.10..0.90] x [0.06..0.94]
+        let in_stem = in_rrect(nx, ny, 0.12, 0.07, 0.22, 0.86, 0.06);
+        let in_top_bar = in_rrect(nx, ny, 0.12, 0.07, 0.48, 0.19, 0.06);
+        let in_mid_bar = in_rrect(nx, ny, 0.12, 0.43, 0.46, 0.17, 0.05);
+
+        // Thick circular bowl for the right side of 'R'
+        let bdx = nx - 0.55;
+        let bdy = ny - 0.335;
+        let bdist = (bdx * bdx + bdy * bdy).sqrt();
+        let in_bowl = nx >= 0.52 && (0.095..=0.265).contains(&bdist);
+
+        // Sculpted angled lightning leg
+        let leg_cx = 0.48 + (ny - 0.52) * 0.90;
+        let in_leg = (0.52..=0.93).contains(&ny) && (nx - leg_cx).abs() <= 0.115;
+
+        // Sharp cyan speed accent chevron tucked under the bowl
+        let accent_cx = 0.80 - (ny - 0.09) * 0.35;
+        let in_accent = (0.07..=0.21).contains(&ny) && (nx - accent_cx).abs() <= 0.065;
+
+        if in_leg && ny > 0.57 {
+            // Vivid sky-cyan accent on the dynamic leg
+            let t = ((ny - 0.57) / 0.36).clamp(0.0, 1.0);
+            Some((
+                14.0 + 42.0 * t,
+                165.0 + 55.0 * t,
+                233.0 + 20.0 * t,
+                1.0,
+            ))
+        } else if in_stem || in_top_bar || in_mid_bar || in_bowl || in_leg {
+            // Rich electric blue vertical gradient
+            let t = ny.clamp(0.0, 1.0);
+            Some((
+                59.0 - 22.0 * t,
+                130.0 - 31.0 * t,
+                246.0 - 11.0 * t,
+                1.0,
+            ))
+        } else if in_accent {
+            Some((56.0, 189.0, 248.0, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+/// Remote Desktop (RemoteLI) — crisp desktop monitor with metallic stand & green RDP badge.
+fn render_remote_monitor_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        // Green connection orb at bottom-right (echoing RemoteLI screenshot!)
+        let gdx = nx - 0.78;
+        let gdy = ny - 0.78;
+        let gdist = (gdx * gdx + gdy * gdy).sqrt();
+        if gdist <= 0.18 {
+            // White arrows inside green orb
+            let in_arr = ((ny - 0.74).abs() <= 0.025 && (0.68..=0.86).contains(&nx))
+                || ((ny - 0.82).abs() <= 0.025 && (0.70..=0.88).contains(&nx));
+            return Some(if in_arr {
+                (255.0, 255.0, 255.0, 1.0)
+            } else {
+                (34.0, 197.0, 94.0, 1.0)
+            });
+        }
+
+        // Monitor outer frame
+        let in_bezel = in_rrect(nx, ny, 0.06, 0.10, 0.84, 0.58, 0.08);
+        let in_screen = in_rrect(nx, ny, 0.12, 0.16, 0.72, 0.45, 0.04);
+        // Stand neck & base
+        let in_neck = (0.41..=0.55).contains(&nx) && (0.68..=0.81).contains(&ny);
+        let in_base = in_rrect(nx, ny, 0.26, 0.79, 0.44, 0.09, 0.04);
+
+        if in_screen {
+            // Vivid sky-to-royal blue screen with subtle diagonal highlight
+            let t = ((nx + ny) * 0.55).clamp(0.0, 1.0);
+            let sheen = if (nx - ny * 0.9 - 0.25).abs() < 0.07 {
+                26.0
+            } else {
+                0.0
+            };
+            Some((
+                (24.0 + 36.0 * t + sheen).min(255.0),
+                (144.0 - 20.0 * t + sheen).min(255.0),
+                (255.0 - 15.0 * t).min(255.0),
+                1.0,
+            ))
+        } else if in_bezel {
+            Some((203.0, 213.0, 225.0, 1.0)) // sleek silver-slate bezel
+        } else if in_neck || in_base {
+            Some((148.0, 163.0, 184.0, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+/// JSON Editor — bold sculpted amber-gold curly braces `{ }` on transparent canvas.
+fn render_json_braces_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        // Mirror around x = 0.5 so left & right braces are perfectly symmetric
+        let mx = if nx <= 0.5 { nx } else { 1.0 - nx };
+        // Center dots inside `{ . . }`
+        let d1 = ((nx - 0.42).powi(2) + (ny - 0.50).powi(2)).sqrt();
+        let d2 = ((nx - 0.58).powi(2) + (ny - 0.50).powi(2)).sqrt();
+        if d1 <= 0.065 || d2 <= 0.065 {
+            return Some((253.0, 224.0, 71.0, 1.0));
+        }
+
+        // Left brace geometry in mx in [0..0.5]
+        let upper_stem = in_rrect(mx, ny, 0.21, 0.14, 0.13, 0.30, 0.05);
+        let lower_stem = in_rrect(mx, ny, 0.21, 0.56, 0.13, 0.30, 0.05);
+        let top_hook = in_rrect(mx, ny, 0.23, 0.10, 0.21, 0.12, 0.05);
+        let bot_hook = in_rrect(mx, ny, 0.23, 0.78, 0.21, 0.12, 0.05);
+        // Middle outward point of `{`
+        let mid_dx = (mx - 0.14).abs();
+        let mid_dy = (ny - 0.50).abs();
+        let in_notch = mx >= 0.07 && mx <= 0.31 && mid_dy <= 0.14 && (mid_dx + mid_dy * 1.1) <= 0.18;
+
+        if upper_stem || lower_stem || top_hook || bot_hook || in_notch {
+            let t = ny.clamp(0.0, 1.0);
+            Some((245.0 - 20.0 * t, 158.0 - 45.0 * t, 11.0 + 6.0 * t, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+/// Screen Recorder — bold coral-red cinema camera body + lens + glowing white REC dot.
+fn render_camera_rec_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        // Camera body on left
+        let in_body = in_rrect(nx, ny, 0.07, 0.22, 0.58, 0.56, 0.12);
+        // Angled lens cone on right
+        let lens_half_h = 0.11 + ((nx - 0.64).max(0.0) / 0.28) * 0.17;
+        let in_lens = (0.64..=0.92).contains(&nx) && (ny - 0.50).abs() <= lens_half_h;
+
+        if in_body {
+            // Crisp white REC dot + ring inside camera body
+            let rd = ((nx - 0.36).powi(2) + (ny - 0.50).powi(2)).sqrt();
+            if rd <= 0.11 {
+                return Some((255.0, 255.0, 255.0, 1.0));
+            }
+            let t = ny.clamp(0.0, 1.0);
+            Some((244.0 - 30.0 * t, 63.0 - 22.0 * t, 94.0 - 20.0 * t, 1.0))
+        } else if in_lens {
+            Some((225.0, 29.0, 72.0, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+/// Hosts Switcher — vibrant emerald globe with bold white horizontal swap arrows.
+fn render_hosts_globe_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        let dx = nx - 0.50;
+        let dy = ny - 0.50;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > 0.43 {
+            return None;
+        }
+        // Meridian & equator white cutouts for instant globe recognition
+        let ring_outer = dist >= 0.365;
+        let eq = (ny - 0.50).abs() <= 0.032;
+        let meridian = ((dx / 0.22).powi(2) + (dy / 0.40).powi(2) - 1.0).abs() <= 0.22;
+        let lat_top = (ny - 0.30).abs() <= 0.026 && dx.abs() <= 0.34;
+        let lat_bot = (ny - 0.70).abs() <= 0.026 && dx.abs() <= 0.34;
+
+        if ring_outer || eq || meridian || lat_top || lat_bot {
+            Some((236.0, 253.0, 245.0, 1.0))
+        } else {
+            let t = ny.clamp(0.0, 1.0);
+            Some((16.0 - 6.0 * t, 185.0 - 35.0 * t, 129.0 - 25.0 * t, 1.0))
+        }
+    })
+}
+
+/// Kill Process — bold crimson shield/octagon with crisp white power/X cut.
+fn render_kill_process_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        let dx = (nx - 0.50).abs();
+        let dy = (ny - 0.50).abs();
+        let in_oct = dx <= 0.43 && dy <= 0.43 && (dx + dy) <= 0.66;
+        if !in_oct {
+            return None;
+        }
+        // Bold white X inside
+        let d1 = ((nx - 0.50) - (ny - 0.50)).abs();
+        let d2 = ((nx - 0.50) + (ny - 0.50)).abs();
+        let in_x = dx <= 0.22 && dy <= 0.22 && (d1 <= 0.075 || d2 <= 0.075);
+        if in_x {
+            Some((255.0, 255.0, 255.0, 1.0))
+        } else {
+            let t = ny.clamp(0.0, 1.0);
+            Some((239.0 - 25.0 * t, 68.0 - 24.0 * t, 68.0 - 18.0 * t, 1.0))
+        }
+    })
+}
+
+/// Plugin Market — crisp 3-facet 3D isometric purple-indigo cube (transparent background).
+fn render_store_cube_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        let cx = nx - 0.50;
+        let cy = ny - 0.50;
+        // Hexagon bounds for isometric cube
+        let half_w = 0.40;
+        let top_y = -0.43;
+        let bot_y = 0.43;
+        if cx.abs() > half_w || cy < top_y || cy > bot_y {
+            return None;
+        }
+        // Upper slanted roof edges
+        let roof_limit = top_y + cx.abs() * 0.52;
+        let floor_limit = bot_y - cx.abs() * 0.52;
+        if cy < roof_limit || cy > floor_limit {
+            return None;
+        }
+        // Divider between top facet and left/right facets
+        let mid_y = -0.02 + cx.abs() * 0.52;
+        if cy < mid_y {
+            // Bright lavender-violet top facet
+            Some((167.0, 139.0, 250.0, 1.0))
+        } else if cx < 0.0 {
+            // Medium purple left facet
+            Some((124.0, 58.0, 237.0, 1.0))
+        } else {
+            // Deep indigo right facet
+            Some((79.0, 70.0, 229.0, 1.0))
+        }
+    })
+}
+
+fn render_magnifier_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        let d = ((nx - 0.42).powi(2) + (ny - 0.42).powi(2)).sqrt();
+        if (0.18..=0.31).contains(&d) {
+            return Some((59.0, 130.0, 246.0, 1.0));
+        }
+        if d < 0.18 {
+            return Some((147.0, 197.0, 253.0, 0.35));
+        }
+        let handle = nx >= 0.58 && ny >= 0.58 && nx <= 0.90 && ny <= 0.90 && (nx - ny).abs() <= 0.085;
+        if handle {
+            Some((37.0, 99.0, 235.0, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+fn render_refresh_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        let dx = nx - 0.50;
+        let dy = ny - 0.50;
+        let d = (dx * dx + dy * dy).sqrt();
+        if (0.24..=0.39).contains(&d) && !(dx > 0.10 && dy < 0.0 && dy > -0.22) {
+            Some((148.0, 163.0, 184.0, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+fn in_rrect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
+    if px < x || px > x + w || py < y || py > y + h {
+        return false;
+    }
+    let rx = if px < x + r {
+        (x + r) - px
+    } else if px > x + w - r {
+        px - (x + w - r)
+    } else {
+        0.0
+    };
+    let ry = if py < y + r {
+        (y + r) - py
+    } else if py > y + h - r {
+        py - (y + h - r)
+    } else {
+        0.0
+    };
+    rx * rx + ry * ry <= r * r
+}
+
+fn extract_shell_icon(target: &str, file_attrs: u32, flags: u32) -> Option<Bitmap> {
+    let wide: Vec<u16> = OsStr::new(target)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let res = unsafe {
+        SHGetFileInfoW(
+            wide.as_ptr(),
+            file_attrs,
+            &mut info,
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            flags,
+        )
+    };
+    if res == 0 || info.hIcon.is_null() {
+        return None;
+    }
+    let bmp = hicon_to_bitmap(info.hIcon);
+    unsafe {
+        DestroyIcon(info.hIcon);
+    }
+    bmp
+}
+
+fn hicon_to_bitmap(hicon: HICON) -> Option<Bitmap> {
+    let mut icon_info: ICONINFO = unsafe { std::mem::zeroed() };
+    if unsafe { GetIconInfo(hicon, &mut icon_info) } == 0 {
+        return None;
+    }
+
+    let color_bmp = icon_info.hbmColor;
+    let mask_bmp = icon_info.hbmMask;
+    let result = if !color_bmp.is_null() {
+        read_hbitmap_rgba(color_bmp, mask_bmp)
+    } else {
+        None
+    };
+
+    unsafe {
+        if !color_bmp.is_null() {
+            DeleteObject(color_bmp as _);
+        }
+        if !mask_bmp.is_null() {
+            DeleteObject(mask_bmp as _);
+        }
+    }
+    result
+}
+
+fn read_hbitmap_rgba(color_bmp: HBITMAP, mask_bmp: HBITMAP) -> Option<Bitmap> {
+    let mut bm: BITMAP = unsafe { std::mem::zeroed() };
+    let got = unsafe {
+        GetObjectW(
+            color_bmp as _,
+            std::mem::size_of::<BITMAP>() as i32,
+            &mut bm as *mut _ as *mut _,
+        )
+    };
+    if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return None;
+    }
+
+    let w = bm.bmWidth as u32;
+    let h = bm.bmHeight as u32;
+    let mut bi: BITMAPINFO = unsafe { std::mem::zeroed() };
+    bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = bm.bmWidth;
+    bi.bmiHeader.biHeight = -bm.bmHeight;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bgra = vec![0u8; (w * h * 4) as usize];
+    let hdc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
+    if hdc.is_null() {
+        return None;
+    }
+    let old = unsafe { SelectObject(hdc, color_bmp as _) };
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            color_bmp,
+            0,
+            h,
+            bgra.as_mut_ptr() as *mut _,
+            &mut bi,
+            DIB_RGB_COLORS,
+        )
+    };
+    unsafe {
+        SelectObject(hdc, old);
+    }
+
+    if lines == 0 {
+        unsafe {
+            DeleteDC(hdc);
+        }
+        return None;
+    }
+
+    let has_alpha = bgra.chunks_exact(4).any(|px| px[3] != 0);
+    if !has_alpha && !mask_bmp.is_null() {
+        let mut mask_bgra = vec![0u8; (w * h * 4) as usize];
+        let old_m = unsafe { SelectObject(hdc, mask_bmp as _) };
+        let ml = unsafe {
+            GetDIBits(
+                hdc,
+                mask_bmp,
+                0,
+                h,
+                mask_bgra.as_mut_ptr() as *mut _,
+                &mut bi,
+                DIB_RGB_COLORS,
+            )
+        };
+        unsafe {
+            SelectObject(hdc, old_m);
+        }
+        if ml > 0 {
+            for (px, mpx) in bgra.chunks_exact_mut(4).zip(mask_bgra.chunks_exact(4)) {
+                px[3] = if mpx[0] == 0 { 255 } else { 0 };
+            }
+        }
+    }
+
+    unsafe {
+        DeleteDC(hdc);
+    }
+
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+
+    Bitmap::from_rgba(w, h, bgra)
+}

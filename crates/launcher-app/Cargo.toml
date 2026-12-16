@@ -1,0 +1,24 @@
+[package]
+name = "rtools"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "RTools"
+path = "src/main.rs"
+
+[dependencies]
+cpui.workspace = true
+cpui-desktop.workspace = true
+launcher-core.workspace = true
+plugin-pulse-search.workspace = true
+plugin-remote-desktop.workspace = true
+plugin-json-editor.workspace = true
+plugin-screen-recorder.workspace = true
+plugin-hosts.workspace = true
+plugin-kill-process.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+winresource = "0.1"
