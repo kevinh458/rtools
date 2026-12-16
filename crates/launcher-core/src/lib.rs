@@ -1,7 +1,9 @@
 pub mod app_scanner;
+pub mod db;
 pub mod fuzzy;
 pub mod icon_util;
 pub mod plugin;
+pub mod settings;
 pub mod store;
 pub mod win_util;
 
@@ -34,7 +36,7 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
-/// Returns the plugins installation directory (`%LOCALAPPDATA%\cpui-tools\plugins`).
+/// Returns the plugins installation directory (`%LOCALAPPDATA%\RTools\plugins`).
 pub fn plugins_dir() -> PathBuf {
     let dir = data_dir().join("plugins");
     let _ = std::fs::create_dir_all(&dir);

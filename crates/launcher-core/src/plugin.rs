@@ -1,20 +1,123 @@
 use cpui::{Ui, Waker};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
+use crate::db::PluginDb;
 use crate::win_util::CREATE_NO_WINDOW;
 
-/// Metadata describing a plugin (used by launcher keyword matching and plugin cards).
+/// Content matcher rule aligned with uTools `features[].cmds` (`regex` / `over`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentMatcher {
+    /// Matches JSON object/array payloads (`{...}` or `[...]`) or escaped JSON strings.
+    JsonPayload,
+    /// Matches IPv4 address or `host:port` (e.g. `192.168.1.10:3389`).
+    IpOrHostPort,
+    /// Matches hosts mapping lines (e.g. `127.0.0.1 api.local`).
+    HostsRule,
+    /// Matches any non-empty text as a lower-priority fallback (uTools `over` cmd).
+    OverFallback,
+}
+
+impl ContentMatcher {
+    /// Evaluates whether `input` matches this rule and returns a ranking score if matched.
+    pub fn match_score(&self, input: &str) -> Option<i32> {
+        let s = input.trim();
+        if s.is_empty() {
+            return None;
+        }
+        match self {
+            ContentMatcher::JsonPayload => {
+                if (s.starts_with('{') && s.ends_with('}'))
+                    || (s.starts_with('[') && s.ends_with(']'))
+                {
+                    if serde_json::from_str::<Value>(s).is_ok() {
+                        return Some(1080);
+                    }
+                    // Even partially-pasted JSON deserves top suggestion
+                    if s.len() >= 4 && (s.contains(':') || s.contains(',')) {
+                        return Some(960);
+                    }
+                }
+                // Escaped JSON string like `"{\"a\":1}"`
+                if s.starts_with("\"{\\") || s.starts_with("{\\\"") {
+                    return Some(980);
+                }
+                None
+            }
+            ContentMatcher::IpOrHostPort => {
+                let host = s.split(':').next().unwrap_or(s);
+                let parts: Vec<&str> = host.split('.').collect();
+                if parts.len() == 4
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
+                {
+                    if let Some(port_s) = s.split(':').nth(1) {
+                        if port_s.parse::<u16>().is_ok() {
+                            return Some(980);
+                        }
+                    } else {
+                        return Some(860);
+                    }
+                }
+                None
+            }
+            ContentMatcher::HostsRule => {
+                let mut iter = s.split_whitespace();
+                let first = iter.next()?;
+                let second = iter.next()?;
+                let parts: Vec<&str> = first.split('.').collect();
+                if parts.len() == 4
+                    && parts.iter().all(|p| p.parse::<u8>().is_ok())
+                    && second.contains('.')
+                {
+                    return Some(970);
+                }
+                None
+            }
+            ContentMatcher::OverFallback => {
+                if s.chars().count() >= 1 {
+                    Some(200)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// A declarative feature entry mirroring uTools `plugin.json -> features[]`.
+#[derive(Debug, Clone)]
+pub struct PluginFeature {
+    pub code: &'static str,
+    pub explain: &'static str,
+    pub keywords: &'static [&'static str],
+    pub matchers: &'static [ContentMatcher],
+}
+
+/// Action payload passed into `on_enter` (mirroring uTools `onPluginEnter({ code, type, payload })`).
+#[derive(Debug, Clone, Default)]
+pub struct EnterAction {
+    pub code: String,
+    pub match_type: String,
+    pub payload: String,
+}
+
+/// Metadata describing a plugin (used by launcher keyword/content matching, settings, and plugin cards).
 #[derive(Debug, Clone)]
 pub struct PluginMeta {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
     pub badge: &'static str,
+    pub version: &'static str,
+    pub author: &'static str,
     pub keywords: &'static [&'static str],
+    pub matchers: &'static [ContentMatcher],
     /// Whether this plugin wants the main search bar input forwarded as `sub_query`.
     pub uses_sub_input: bool,
     pub sub_input_placeholder: &'static str,
@@ -28,20 +131,28 @@ pub struct PluginHostActions {
     pub toast: Option<String>,
     pub toggle_theme: bool,
     pub set_sub_query: Option<String>,
+    pub open_settings: bool,
 }
 
 /// Context passed into plugin UI rendering and lifecycle callbacks.
+/// Provides uTools-style host capabilities (`db`, `toast`, `hide_window`, `set_sub_query`, etc.).
 pub struct PluginCtx {
     pub waker: Option<Waker>,
     pub dark_mode: bool,
+    pub db: PluginDb,
     pub actions: PluginHostActions,
 }
 
 impl PluginCtx {
     pub fn new(waker: Option<Waker>, dark_mode: bool) -> Self {
+        Self::for_plugin("rtools-core", waker, dark_mode)
+    }
+
+    pub fn for_plugin(plugin_id: &str, waker: Option<Waker>, dark_mode: bool) -> Self {
         Self {
             waker,
             dark_mode,
+            db: PluginDb::new(plugin_id),
             actions: PluginHostActions::default(),
         }
     }
@@ -65,13 +176,18 @@ impl PluginCtx {
     pub fn set_sub_query(&mut self, q: impl Into<String>) {
         self.actions.set_sub_query = Some(q.into());
     }
+
+    pub fn open_settings(&mut self) {
+        self.actions.open_settings = true;
+    }
 }
 
 /// Trait implemented by all built-in Rust + CPUI plugins.
+/// Follows the uTools plugin lifecycle (`onPluginEnter` / `onPluginOut` / `subInput` / `db`).
 pub trait BuiltinPlugin {
     fn meta(&self) -> PluginMeta;
 
-    /// Called when the user enters this plugin (optionally passing initial query text).
+    /// Called when the user enters this plugin (optionally passing initial query/matched payload).
     fn on_enter(&mut self, _initial_query: &str, _ctx: &mut PluginCtx) {}
 
     /// Called when the user leaves this plugin or hides the launcher window.
@@ -92,8 +208,17 @@ pub trait BuiltinPlugin {
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic External Rust Plugin Protocol (JSON-RPC over stdin/stdout, 0 MB idle)
+// Dynamic External Rust Plugin Protocol (uTools-inspired plugin.json + JSON-RPC)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DynamicFeatureSpec {
+    pub code: String,
+    #[serde(default)]
+    pub explain: String,
+    #[serde(default)]
+    pub cmds: Vec<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DynamicPluginManifest {
@@ -102,8 +227,26 @@ pub struct DynamicPluginManifest {
     pub version: String,
     pub description: String,
     pub author: String,
+    #[serde(default)]
     pub keywords: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<DynamicFeatureSpec>,
     pub entry: String,
+}
+
+impl DynamicPluginManifest {
+    /// Collects all searchable keywords from both top-level `keywords` and uTools-style `features[].cmds`.
+    pub fn all_keywords(&self) -> Vec<String> {
+        let mut out = self.keywords.clone();
+        for f in &self.features {
+            for c in &f.cmds {
+                if !out.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                    out.push(c.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -118,11 +261,26 @@ pub struct DynamicQueryItem {
     pub payload: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DynamicDbWrite {
+    pub key: String,
+    pub value: Value,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 enum DynamicRequest<'a> {
-    Query { query: &'a str },
-    Execute { id: &'a str, payload: &'a str },
+    Query {
+        query: &'a str,
+        plugin_id: &'a str,
+        local_data_dir: String,
+    },
+    Execute {
+        id: &'a str,
+        payload: &'a str,
+        plugin_id: &'a str,
+        local_data_dir: String,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,6 +295,12 @@ pub struct DynamicResponse {
     pub open_url: Option<String>,
     #[serde(default)]
     pub hide_window: bool,
+    /// Optional `dbStorage.setItem` writes persisted into the host's cloud-ready `PluginDb`.
+    #[serde(default)]
+    pub db_set: Vec<DynamicDbWrite>,
+    /// Optional `dbStorage.removeItem` keys.
+    #[serde(default)]
+    pub db_remove: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,11 +312,26 @@ pub struct InstalledDynamicPlugin {
 
 impl InstalledDynamicPlugin {
     pub fn query(&self, text: &str) -> Result<DynamicResponse, String> {
-        self.call(&DynamicRequest::Query { query: text })
+        let local_data_dir = crate::db::plugin_local_data_dir(&self.manifest.id)
+            .to_string_lossy()
+            .into_owned();
+        self.call(&DynamicRequest::Query {
+            query: text,
+            plugin_id: &self.manifest.id,
+            local_data_dir,
+        })
     }
 
     pub fn execute(&self, id: &str, payload: &str) -> Result<DynamicResponse, String> {
-        self.call(&DynamicRequest::Execute { id, payload })
+        let local_data_dir = crate::db::plugin_local_data_dir(&self.manifest.id)
+            .to_string_lossy()
+            .into_owned();
+        self.call(&DynamicRequest::Execute {
+            id,
+            payload,
+            plugin_id: &self.manifest.id,
+            local_data_dir,
+        })
     }
 
     fn call(&self, req: &DynamicRequest<'_>) -> Result<DynamicResponse, String> {
@@ -180,7 +359,20 @@ impl InstalledDynamicPlugin {
             .map_err(|e| format!("读取插件响应失败: {e}"))?;
         let _ = child.wait();
 
-        serde_json::from_str::<DynamicResponse>(out_line.trim())
-            .map_err(|e| format!("解析插件响应 JSON 失败: {e}"))
+        let resp = serde_json::from_str::<DynamicResponse>(out_line.trim())
+            .map_err(|e| format!("解析插件响应 JSON 失败: {e}"))?;
+
+        // Apply any cloud-synced dbStorage mutations requested by the external plugin
+        if !resp.db_set.is_empty() || !resp.db_remove.is_empty() {
+            let db = PluginDb::new(&self.manifest.id);
+            for w in &resp.db_set {
+                let _ = db.put(&w.key, w.value.clone(), None);
+            }
+            for k in &resp.db_remove {
+                let _ = db.remove(k);
+            }
+        }
+
+        Ok(resp)
     }
 }

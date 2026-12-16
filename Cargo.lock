@@ -2104,6 +2104,7 @@ dependencies = [
  "launcher-core",
  "serde",
  "serde_json",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2258,6 +2259,7 @@ dependencies = [
 name = "rtools"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "cpui",
  "cpui-desktop",
  "launcher-core",

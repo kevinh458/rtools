@@ -1,6 +1,34 @@
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+
+use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
+};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFOEXW, MonitorFromPoint,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
+use windows_sys::Win32::System::Threading::{
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW,
+};
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -99,14 +127,12 @@ pub fn flush_dns() -> Result<String, String> {
 
 /// Writes `content` to `dest_path`, automatically elevating with UAC if direct write fails with permission denied.
 pub fn write_file_elevated(dest_path: &str, content: &str) -> Result<(), String> {
-    // Try direct write first (works if already running as Administrator).
     if std::fs::write(dest_path, content).is_ok() {
         return Ok(());
     }
 
-    // Write to a temp file and copy with an elevated PowerShell UAC prompt.
     let tmp = std::env::temp_dir().join(format!(
-        "cpui_tools_elevated_{}.tmp",
+        "rtools_elevated_{}.tmp",
         std::process::id()
     ));
     std::fs::write(&tmp, content).map_err(|e| format!("写入临时文件失败: {e}"))?;
@@ -134,5 +160,388 @@ pub fn write_file_elevated(dest_path: &str, content: &str) -> Result<(), String>
         } else {
             Err(format!("提权写入失败: {err}"))
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Native Win32 Window Polish (uTools-grade Instant Show, Rounded Corners, No Taskbar Icon)
+// ---------------------------------------------------------------------------
+
+/// Configures a launcher window with:
+/// - Native Windows 11 rounded corners (`DWMWCP_ROUND`)
+/// - Disabled sluggish DWM show/hide transition animation (`DWMWA_TRANSITIONS_FORCEDISABLED`)
+/// - Optional `WS_EX_TOOLWINDOW` (and removing `WS_EX_APPWINDOW`) so no taskbar button appears
+pub fn configure_launcher_window(hwnd_raw: isize, skip_taskbar: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        // 1. Native Windows 11 hardware rounded corners + drop shadow
+        let corner_pref: u32 = DWMWCP_ROUND as u32;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            &corner_pref as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        // 2. Disable Windows' sluggish built-in DWM fade/zoom animation on ShowWindow/Hide
+        let disable_transitions: BOOL = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+            &disable_transitions as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+
+        // 3. Enforce taskbar exclusion for the main launcher window (tray-only like uTools)
+        if skip_taskbar {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let desired = (ex | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
+            if desired != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired);
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+        }
+    }
+}
+
+/// Applies smooth window alpha (`0..=255`) using `WS_EX_LAYERED` for silky fade-in animation.
+/// Restores non-layered mode when `alpha == 255` and `release_layered == true` to avoid extra DWM cost.
+pub fn set_window_alpha(hwnd_raw: isize, alpha: u8, release_layered: bool) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let has_layered = (ex & (WS_EX_LAYERED as isize)) != 0;
+        if alpha == 255 && release_layered {
+            if has_layered {
+                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED as isize));
+            }
+            return;
+        }
+        if !has_layered {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | (WS_EX_LAYERED as isize));
+        }
+        SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+    }
+}
+
+/// Reliably brings `hwnd_raw` to foreground and grabs keyboard focus even when invoked
+/// from a global hotkey while another elevated or fullscreen-ish app is active.
+pub fn force_focus_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        let fg = GetForegroundWindow();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+    }
+}
+
+/// Returns the work area `(x, y, width, height)` in physical pixels of the monitor
+/// currently containing the mouse cursor.
+pub fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let mut pt: POINT = std::mem::zeroed();
+        if GetCursorPos(&mut pt) == 0 {
+            return None;
+        }
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_null() {
+            return None;
+        }
+        let mut info: MONITORINFOEXW = std::mem::zeroed();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _) == 0 {
+            return None;
+        }
+        let r = info.monitorInfo.rcWork;
+        Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Startup Registry Management (HKCU\Software\Microsoft\Windows\CurrentVersion\Run)
+// ---------------------------------------------------------------------------
+
+const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const RUN_VALUE_NAME: &str = "RTools";
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+pub fn is_auto_start_enabled() -> bool {
+    let subkey = to_wide(RUN_SUBKEY);
+    let val_name = to_wide(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return false;
+        }
+        let exists = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ) == 0;
+        RegCloseKey(hkey);
+        exists
+    }
+}
+
+pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    let subkey = to_wide(RUN_SUBKEY);
+    let val_name = to_wide(RUN_VALUE_NAME);
+    unsafe {
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        if rc != 0 {
+            return Err(format!("无法打开开机自启注册表项 (错误码 {rc})"));
+        }
+        let res = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("获取程序路径失败: {e}"))?
+                .to_string_lossy()
+                .into_owned();
+            let quoted = format!("\"{exe}\"");
+            let data = to_wide(&quoted);
+            let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
+            let st = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            );
+            if st == 0 {
+                Ok(())
+            } else {
+                Err(format!("写入开机自启失败 (错误码 {st})"))
+            }
+        } else {
+            let _ = RegDeleteValueW(hkey, val_name.as_ptr());
+            Ok(())
+        };
+        RegCloseKey(hkey);
+        res
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Monitors & Visible Windows Enumeration (for Screen Recorder)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct DisplayMonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct DesktopWindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Enumerates all active desktop monitors with their virtual desktop coordinates.
+pub fn list_display_monitors() -> Vec<DisplayMonitorInfo> {
+    unsafe extern "system" fn enum_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let list = &mut *(lparam as *mut Vec<DisplayMonitorInfo>);
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _) != 0 {
+                let r = info.monitorInfo.rcMonitor;
+                let primary = (info.monitorInfo.dwFlags & 1) != 0;
+                let idx = list.len();
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                let name = if primary {
+                    format!("主显示器 ({w}×{h})")
+                } else {
+                    format!("显示器 {} ({w}×{h})", idx + 1)
+                };
+                list.push(DisplayMonitorInfo {
+                    index: idx,
+                    name,
+                    x: r.left,
+                    y: r.top,
+                    width: w,
+                    height: h,
+                    is_primary: primary,
+                });
+            }
+            1
+        }
+    }
+
+    let mut list: Vec<DisplayMonitorInfo> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(enum_cb),
+            (&mut list as *mut Vec<DisplayMonitorInfo>) as LPARAM,
+        );
+    }
+    list
+}
+
+/// Enumerates all visible top-level application windows on the desktop for Window Recording.
+pub fn list_visible_windows() -> Vec<DesktopWindowInfo> {
+    unsafe extern "system" fn enum_win_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (ex & (WS_EX_TOOLWINDOW as isize)) != 0 {
+                return 1;
+            }
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return 1;
+            }
+            let mut buf = vec![0u16; (len + 1) as usize];
+            let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if got <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&buf[..got as usize])
+                .trim()
+                .to_string();
+            if title.is_empty()
+                || title == "Program Manager"
+                || title == "Windows Input Experience"
+                || title == "RTools"
+            {
+                return 1;
+            }
+            let mut rect: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return 1;
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w < 120 || h < 80 {
+                return 1;
+            }
+
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            let process_name = query_process_name(pid).unwrap_or_default();
+
+            let list = &mut *(lparam as *mut Vec<DesktopWindowInfo>);
+            list.push(DesktopWindowInfo {
+                hwnd: hwnd as isize,
+                title,
+                process_name,
+                x: rect.left,
+                y: rect.top,
+                width: w,
+                height: h,
+            });
+            1
+        }
+    }
+
+    let mut list: Vec<DesktopWindowInfo> = Vec::new();
+    unsafe {
+        EnumWindows(
+            Some(enum_win_cb),
+            (&mut list as *mut Vec<DesktopWindowInfo>) as LPARAM,
+        );
+    }
+    list
+}
+
+/// Refreshes a window's current bounding box `(x, y, width, height)`.
+pub fn get_window_rect(hwnd_raw: isize) -> Option<(i32, i32, i32, i32)> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd_raw as HWND, &mut rect) == 0 {
+            return None;
+        }
+        let w = rect.right - rect.left;
+        let h = rect.bottom - rect.top;
+        if w > 0 && h > 0 {
+            Some((rect.left, rect.top, w, h))
+        } else {
+            None
+        }
+    }
+}
+
+fn query_process_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut size);
+        CloseHandle(h);
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
     }
 }

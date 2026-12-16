@@ -124,6 +124,7 @@ pub fn install_remote_plugin(
         description: entry.description.clone(),
         author: entry.author.clone(),
         keywords: entry.keywords.clone(),
+        features: Vec::new(),
         entry: exe_name,
     };
     let manifest_path = plugin_dir.join("plugin.json");

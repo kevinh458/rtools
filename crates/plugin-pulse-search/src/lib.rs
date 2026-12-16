@@ -1,7 +1,8 @@
 use chrono::{DateTime, Local, TimeZone};
 use cpui::{Align, Color, CursorIcon, IconName, Key, Shortcut, Ui, Waker};
+use launcher_core::db::PluginDb;
 use launcher_core::icon_util;
-use launcher_core::plugin::{BuiltinPlugin, PluginCtx, PluginMeta};
+use launcher_core::plugin::{BuiltinPlugin, ContentMatcher, PluginCtx, PluginMeta};
 use launcher_core::win_util::{self, CREATE_NO_WINDOW};
 use serde::{Deserialize, Serialize};
 use std::os::windows::ffi::OsStrExt;
@@ -131,7 +132,8 @@ impl PulseSearchPlugin {
         let (evt_tx, evt_rx) = mpsc::channel();
         std::thread::spawn(move || worker_loop(cmd_rx, evt_tx));
 
-        let history: PulseHistory = launcher_core::load_json("pulse_history.json");
+        let db = PluginDb::new("pulse-search");
+        let history: PulseHistory = db.load_or_migrate("history", "pulse_history.json");
         let has_pulse_exe = find_pulse_executable().is_some();
 
         Self {
@@ -207,7 +209,8 @@ impl PulseSearchPlugin {
         self.history.items.retain(|x| x != q);
         self.history.items.insert(0, q.to_string());
         self.history.items.truncate(10);
-        let _ = launcher_core::save_json("pulse_history.json", &self.history);
+        let db = PluginDb::new("pulse-search");
+        let _ = db.set_item("history", &self.history);
     }
 
     fn run_hit_action(&mut self, index: usize, action: &str, ui: &mut Ui<'_>, ctx: &mut PluginCtx) {
@@ -280,7 +283,10 @@ impl BuiltinPlugin for PulseSearchPlugin {
             name: "Pulse 全盘搜索",
             description: "直连 PulseIndex 命名管道极速全盘搜索（退出自动断连释放内存）",
             badge: "全盘搜索",
+            version: "0.2.0",
+            author: "RTools",
             keywords: &["ps", "pulse", "搜文件", "全盘搜索", "找文件", "everything"],
+            matchers: &[ContentMatcher::OverFallback],
             uses_sub_input: true,
             sub_input_placeholder: "输入文件名 / 拼音 / ext:pdf / size:>50mb / dm:today ...",
         }
@@ -519,7 +525,8 @@ impl BuiltinPlugin for PulseSearchPlugin {
                             ui.spacer();
                             if ui.button("清空").ghost().small().clicked() {
                                 self.history.items.clear();
-                                let _ = launcher_core::save_json("pulse_history.json", &self.history);
+                                let db = PluginDb::new("pulse-search");
+                                let _ = db.set_item("history", &self.history);
                             }
                         });
                         let mut picked: Option<String> = None;

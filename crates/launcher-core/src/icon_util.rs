@@ -1,9 +1,12 @@
-use cpui::Bitmap;
-use std::collections::HashMap;
+use cpui::{Bitmap, Waker};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
+
+use crate::app_scanner::LaunchTarget;
 
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
@@ -19,11 +22,94 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICO
 
 /// Global thread-safe cache of extracted Windows icons & bespoke plugin icons.
 static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Bitmap>>>> = OnceLock::new();
+static ICON_IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static ICON_WORKER_TX: OnceLock<Sender<(String, LaunchTarget, Option<Waker>)>> = OnceLock::new();
 
 const PULSE_LOGO_PNG: &[u8] = include_bytes!("../assets/pulse-search.png");
 
 fn cache() -> &'static Mutex<HashMap<String, Option<Bitmap>>> {
     ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn in_flight() -> &'static Mutex<HashSet<String>> {
+    ICON_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn worker_tx() -> &'static Sender<(String, LaunchTarget, Option<Waker>)> {
+    ICON_WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(String, LaunchTarget, Option<Waker>)>();
+        std::thread::spawn(move || {
+            ensure_com_init();
+            while let Ok((key, target, waker)) = rx.recv() {
+                let bmp = resolve_target_sync(&target);
+                if let Ok(mut g) = cache().lock() {
+                    if g.len() > 1200 {
+                        g.clear();
+                    }
+                    g.insert(key.clone(), bmp);
+                }
+                if let Ok(mut f) = in_flight().lock() {
+                    f.remove(&key);
+                }
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            }
+        });
+        tx
+    })
+}
+
+fn target_cache_key(target: &LaunchTarget) -> String {
+    match target {
+        LaunchTarget::ShellPath(p) => format!("path:{p}"),
+        LaunchTarget::UwpAppId(id) => format!("uwp:{id}"),
+        LaunchTarget::Command { exe, .. } => format!("sys:{exe}"),
+        LaunchTarget::Uri(u) => format!("sys:{u}"),
+    }
+}
+
+fn resolve_target_sync(target: &LaunchTarget) -> Option<Bitmap> {
+    match target {
+        LaunchTarget::ShellPath(p) => get_path_icon(p),
+        LaunchTarget::UwpAppId(id) => get_uwp_app_icon(id),
+        LaunchTarget::Command { exe, .. } => get_system_app_icon(exe),
+        LaunchTarget::Uri(u) => get_system_app_icon(u),
+    }
+}
+
+/// Non-blocking icon lookup for the UI thread (0 disk/COM stall!).
+/// If not cached yet, queues background extraction and wakes UI via `waker` once ready.
+pub fn get_app_icon_nonblocking(target: &LaunchTarget, waker: Option<Waker>) -> Option<Bitmap> {
+    let key = target_cache_key(target);
+    if let Ok(g) = cache().try_lock()
+        && let Some(cached) = g.get(&key)
+    {
+        return cached.clone();
+    }
+    let should_queue = if let Ok(mut f) = in_flight().try_lock() {
+        f.insert(key.clone())
+    } else {
+        false
+    };
+    if should_queue {
+        let _ = worker_tx().send((key, target.clone(), waker));
+    }
+    None
+}
+
+/// Background-thread pre-warming for an app icon.
+pub fn prefetch_app_icon(target: &LaunchTarget) {
+    let key = target_cache_key(target);
+    if let Ok(g) = cache().lock()
+        && g.contains_key(&key)
+    {
+        return;
+    }
+    let bmp = resolve_target_sync(target);
+    if let Ok(mut g) = cache().lock() {
+        g.insert(key, bmp);
+    }
 }
 
 fn ensure_com_init() {
@@ -251,6 +337,7 @@ pub fn get_plugin_bitmap(plugin_id: &str) -> Bitmap {
         "kill-process" => Bitmap::from_rgba(64, 64, render_kill_process_icon(64)).unwrap(),
         "store" => Bitmap::from_rgba(64, 64, render_store_cube_icon(64)).unwrap(),
         "rescan" => Bitmap::from_rgba(64, 64, render_refresh_icon(64)).unwrap(),
+        "settings" => Bitmap::from_rgba(64, 64, render_settings_gear_icon(64)).unwrap(),
         _ => Bitmap::from_rgba(64, 64, render_store_cube_icon(64)).unwrap(),
     };
 
@@ -565,6 +652,23 @@ fn render_refresh_icon(size: u32) -> Vec<u8> {
         let d = (dx * dx + dy * dy).sqrt();
         if (0.24..=0.39).contains(&d) && !(dx > 0.10 && dy < 0.0 && dy > -0.22) {
             Some((148.0, 163.0, 184.0, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+fn render_settings_gear_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        let dx = nx - 0.50;
+        let dy = ny - 0.50;
+        let d = (dx * dx + dy * dy).sqrt();
+        let angle = dy.atan2(dx);
+        let teeth = (angle * 8.0).cos() * 0.055;
+        let outer = 0.37 + teeth;
+        if d <= outer && d >= 0.15 {
+            let t = ny.clamp(0.0, 1.0);
+            Some((99.0 - 20.0 * t, 102.0 + 25.0 * t, 241.0 - 15.0 * t, 1.0))
         } else {
             None
         }

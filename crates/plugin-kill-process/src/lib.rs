@@ -1,10 +1,11 @@
-use cpui::{Align, Color, Ui};
+use cpui::{Align, Color, Ui, Waker};
 use launcher_core::plugin::{BuiltinPlugin, PluginCtx, PluginMeta};
 use launcher_core::win_util::{self, CREATE_NO_WINDOW};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
 #[derive(Debug, Clone)]
 struct ProcRow {
@@ -15,78 +16,111 @@ struct ProcRow {
     exe_path: String,
 }
 
+enum WorkerCmd {
+    Refresh(Option<Waker>),
+}
+
+struct Snapshot {
+    rows: Vec<ProcRow>,
+    total_mem_gb: f64,
+}
+
 pub struct KillProcessPlugin {
-    sys: System,
+    cmd_tx: Sender<WorkerCmd>,
+    snap_rx: Receiver<Snapshot>,
     rows: Vec<ProcRow>,
     query: String,
     sort_by: usize, // 0: 内存↓, 1: CPU↓, 2: 名称A-Z, 3: PID
     last_refresh: Instant,
+    refreshing: bool,
     total_mem_gb: f64,
 }
 
 impl KillProcessPlugin {
     pub fn new() -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
+        let (snap_tx, snap_rx) = mpsc::channel::<Snapshot>();
+
+        // Dedicated background worker so process enumeration NEVER stalls the UI thread!
+        std::thread::spawn(move || {
+            let mut sys = System::new();
+            while let Ok(WorkerCmd::Refresh(waker)) = cmd_rx.recv() {
+                // Drain coalesced duplicate refresh requests
+                let mut latest_waker = waker;
+                while let Ok(WorkerCmd::Refresh(w)) = cmd_rx.try_recv() {
+                    if w.is_some() {
+                        latest_waker = w;
+                    }
+                }
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::everything(),
+                );
+                let mut list = Vec::with_capacity(sys.processes().len());
+                let mut mem_sum = 0u64;
+                for (pid, proc_) in sys.processes() {
+                    let mem = proc_.memory();
+                    mem_sum += mem;
+                    list.push(ProcRow {
+                        pid: pid.as_u32(),
+                        name: proc_.name().to_string_lossy().into_owned(),
+                        memory_mb: mem as f64 / (1024.0 * 1024.0),
+                        cpu_percent: proc_.cpu_usage(),
+                        exe_path: proc_
+                            .exe()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    });
+                }
+                let _ = snap_tx.send(Snapshot {
+                    rows: list,
+                    total_mem_gb: mem_sum as f64 / (1024.0 * 1024.0 * 1024.0),
+                });
+                if let Some(w) = latest_waker {
+                    w.wake();
+                }
+            }
+        });
+
         Self {
-            sys: System::new(),
+            cmd_tx,
+            snap_rx,
             rows: Vec::new(),
             query: String::new(),
             sort_by: 0,
             last_refresh: Instant::now() - Duration::from_secs(10),
+            refreshing: false,
             total_mem_gb: 0.0,
         }
     }
 
-    fn refresh(&mut self) {
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::everything(),
-        );
+    fn request_refresh(&mut self, waker: Option<Waker>) {
         self.last_refresh = Instant::now();
-
-        let mut list = Vec::with_capacity(self.sys.processes().len());
-        let mut mem_sum = 0u64;
-        for (pid, proc_) in self.sys.processes() {
-            let mem = proc_.memory();
-            mem_sum += mem;
-            list.push(ProcRow {
-                pid: pid.as_u32(),
-                name: proc_.name().to_string_lossy().into_owned(),
-                memory_mb: mem as f64 / (1024.0 * 1024.0),
-                cpu_percent: proc_.cpu_usage(),
-                exe_path: proc_
-                    .exe()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-            });
-        }
-        self.total_mem_gb = mem_sum as f64 / (1024.0 * 1024.0 * 1024.0);
-        self.rows = list;
+        self.refreshing = true;
+        let _ = self.cmd_tx.send(WorkerCmd::Refresh(waker));
     }
 
     fn kill_pid(&mut self, pid: u32, tree: bool, name: &str, ctx: &mut PluginCtx) {
-        let ok = if tree {
-            Command::new("taskkill.exe")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .is_ok_and(|s| s.success())
-        } else if let Some(p) = self.sys.process(Pid::from_u32(pid)) {
-            p.kill()
-        } else {
-            Command::new("taskkill.exe")
-                .args(["/F", "/PID", &pid.to_string()])
-                .creation_flags(CREATE_NO_WINDOW)
-                .status()
-                .is_ok_and(|s| s.success())
-        };
+        let mut args = vec!["/F"];
+        if tree {
+            args.push("/T");
+        }
+        let pid_str = pid.to_string();
+        args.extend(["/PID", &pid_str]);
+
+        let ok = Command::new("taskkill.exe")
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
 
         if ok {
             ctx.toast(format!(
                 "已{}结束进程 {name} (PID {pid})",
                 if tree { "强制(含子进程)" } else { "" }
             ));
-            self.refresh();
+            self.request_refresh(ctx.waker.clone());
         } else {
             ctx.toast(format!("结束进程 {name} (PID {pid}) 失败（可能需要管理员权限）"));
         }
@@ -104,8 +138,10 @@ impl BuiltinPlugin for KillProcessPlugin {
         PluginMeta {
             id: "kill-process",
             name: "关闭进程",
-            description: "搜索系统进程、查看内存/CPU 占用并一键结束进程或进程树",
+            description: "后台无卡顿搜索系统进程、查看内存/CPU 占用并一键结束进程或进程树",
             badge: "系统管理",
+            version: "0.2.0",
+            author: "RTools",
             keywords: &[
                 "kill",
                 "process",
@@ -116,30 +152,37 @@ impl BuiltinPlugin for KillProcessPlugin {
                 "进程",
                 "jc",
             ],
+            matchers: &[],
             uses_sub_input: true,
-            sub_input_placeholder: "输入进程名、PID 或路径过滤（例如: utools / node / chrome / 1234）...",
+            sub_input_placeholder: "输入进程名、PID 或路径过滤（例如: node / chrome / 1234）...",
         }
     }
 
-    fn on_enter(&mut self, initial_query: &str, _ctx: &mut PluginCtx) {
+    fn on_enter(&mut self, initial_query: &str, ctx: &mut PluginCtx) {
         self.query = initial_query.trim().to_string();
-        self.refresh();
+        self.request_refresh(ctx.waker.clone());
     }
 
     fn on_query_change(&mut self, query: &str, _ctx: &mut PluginCtx) {
         self.query = query.to_string();
     }
 
+    fn poll(&mut self, _ctx: &mut PluginCtx) {
+        while let Ok(snap) = self.snap_rx.try_recv() {
+            self.rows = snap.rows;
+            self.total_mem_gb = snap.total_mem_gb;
+            self.refreshing = false;
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui<'_>, ctx: &mut PluginCtx) {
-        // Auto-refresh every 3 seconds while open
-        if self.last_refresh.elapsed() >= Duration::from_secs(3) {
-            self.refresh();
+        if !self.refreshing && self.last_refresh.elapsed() >= Duration::from_secs(3) {
+            self.request_refresh(ctx.waker.clone());
         }
         ui.request_repaint_after(Duration::from_secs(3));
 
         let t = ui.theme();
 
-        // Top toolbar
         ui.row()
             .w_fill()
             .px(14)
@@ -157,8 +200,13 @@ impl BuiltinPlugin for KillProcessPlugin {
                 ];
                 ui.select(&mut self.sort_by, &sort_opts).small().w(104);
 
-                if ui.button("立即刷新").outline().small().clicked() {
-                    self.refresh();
+                if ui
+                    .button(if self.refreshing { "刷新中…" } else { "立即刷新" })
+                    .outline()
+                    .small()
+                    .clicked()
+                {
+                    self.request_refresh(ctx.waker.clone());
                 }
 
                 ui.spacer();
@@ -173,7 +221,6 @@ impl BuiltinPlugin for KillProcessPlugin {
 
         ui.separator();
 
-        // Filter & sort
         let q = self.query.trim().to_lowercase();
         let mut filtered: Vec<ProcRow> = self
             .rows
@@ -202,7 +249,12 @@ impl BuiltinPlugin for KillProcessPlugin {
                 .p(32)
                 .items_center()
                 .children(|ui| {
-                    ui.text("未找到匹配的运行中进程").muted();
+                    ui.text(if self.refreshing {
+                        "正在后台读取系统进程列表…"
+                    } else {
+                        "未找到匹配的运行中进程"
+                    })
+                    .muted();
                 });
             return;
         }
@@ -239,7 +291,7 @@ impl BuiltinPlugin for KillProcessPlugin {
                         ui.column().w_fill().gap(1).children(|ui| {
                             ui.text(&row.name).font_medium();
                             if !row.exe_path.is_empty() {
-                                ui.text(&row.exe_path).text_sm().muted();
+                                ui.text(&row.exe_path).text_sm().muted().truncate();
                             }
                         });
                         ui.text(format_args!("{:.1} MB", row.memory_mb))

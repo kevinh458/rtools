@@ -4,9 +4,11 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::db::PluginDb;
 use crate::fuzzy::SearchTokens;
 use crate::win_util::{self, CREATE_NO_WINDOW};
 
@@ -24,7 +26,7 @@ impl AppKind {
             AppKind::System => "系统工具",
             AppKind::StartMenu => "应用程序",
             AppKind::Uwp => "系统应用",
-            AppKind::Custom => "自定义",
+            AppKind::Custom => "自定义目录",
         }
     }
 }
@@ -65,31 +67,68 @@ impl AppEntry {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct UsageStats {
-    counts: HashMap<String, u32>,
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct UsageStats {
+    #[serde(default)]
+    pub counts: HashMap<String, u32>,
+    #[serde(default)]
+    pub last_used_ms: HashMap<String, i64>,
 }
 
-/// Manages the indexed list of system apps, Start Menu apps, and UWP apps,
-/// with automatic filesystem watching + periodic refresh when apps are added/removed.
+impl UsageStats {
+    pub fn boost_for(&self, id: &str) -> i32 {
+        let freq = self.counts.get(id).copied().unwrap_or(0) as i32;
+        if freq == 0 {
+            return 0;
+        }
+        let freq_boost = (freq * 16).min(180);
+        let recency_boost = if let Some(&ts) = self.last_used_ms.get(id) {
+            let now = now_ms();
+            let age_hours = ((now - ts).max(0) / (1000 * 3600)) as i32;
+            if age_hours < 2 {
+                45
+            } else if age_hours < 24 {
+                25
+            } else if age_hours < 24 * 7 {
+                10
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        freq_boost + recency_boost
+    }
+
+    pub fn count_of(&self, id: &str) -> u32 {
+        self.counts.get(id).copied().unwrap_or(0)
+    }
+}
+
+/// Manages the indexed list of system apps, Start Menu apps, UWP apps, and custom dirs,
+/// with automatic filesystem watching, periodic refresh, and unified usage tracking in `PluginDb`.
 pub struct AppIndex {
     entries: Arc<Mutex<Vec<AppEntry>>>,
     usage: UsageStats,
+    custom_dirs: Arc<Mutex<Vec<String>>>,
     dirty_flag: Arc<Mutex<bool>>,
     _watcher: Option<RecommendedWatcher>,
     last_refresh: Arc<Mutex<Instant>>,
     scanning: Arc<Mutex<bool>>,
+    version: Arc<AtomicU64>,
 }
 
 impl AppIndex {
-    pub fn new() -> Self {
+    pub fn new(custom_dirs_init: Vec<String>) -> Self {
         let entries = Arc::new(Mutex::new(builtin_system_apps()));
         let dirty_flag = Arc::new(Mutex::new(false));
         let last_refresh = Arc::new(Mutex::new(Instant::now()));
         let scanning = Arc::new(Mutex::new(false));
-        let usage: UsageStats = crate::load_json("app_usage.json");
+        let version = Arc::new(AtomicU64::new(1));
 
-        // Watch Start Menu folders so newly installed apps are auto-detected.
+        let db = PluginDb::new("rtools-core");
+        let usage: UsageStats = db.load_or_migrate("usage_stats", "app_usage.json");
+
         let watcher_dirty = Arc::clone(&dirty_flag);
         let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if res.is_ok()
@@ -111,16 +150,31 @@ impl AppIndex {
         let index = Self {
             entries,
             usage,
+            custom_dirs: Arc::new(Mutex::new(custom_dirs_init)),
             dirty_flag,
             _watcher: watcher,
             last_refresh,
             scanning,
+            version,
         };
         index.trigger_rescan(None);
         index
     }
 
-    /// Triggers an asynchronous full rescan of Start Menu, UWP/Store apps, and System tools.
+    /// Monotonically increasing revision number; changes whenever apps or usage stats update.
+    pub fn version(&self) -> u64 {
+        self.version.load(Ordering::Relaxed)
+    }
+
+    /// Updates custom scan directories and triggers a fresh background rescan.
+    pub fn set_custom_dirs(&self, dirs: Vec<String>, waker: Option<cpui::Waker>) {
+        if let Ok(mut g) = self.custom_dirs.lock() {
+            *g = dirs;
+        }
+        self.trigger_rescan(waker);
+    }
+
+    /// Triggers an asynchronous full rescan of Start Menu, UWP/Store apps, System tools, and custom dirs.
     pub fn trigger_rescan(&self, waker: Option<cpui::Waker>) {
         if let Ok(mut s) = self.scanning.lock() {
             if *s {
@@ -129,12 +183,22 @@ impl AppIndex {
             *s = true;
         }
         let entries = Arc::clone(&self.entries);
+        let custom_dirs = self
+            .custom_dirs
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let last_refresh = Arc::clone(&self.last_refresh);
         let scanning = Arc::clone(&self.scanning);
         let dirty_flag = Arc::clone(&self.dirty_flag);
+        let version = Arc::clone(&self.version);
 
         std::thread::spawn(move || {
-            let scanned = scan_all_apps();
+            let scanned = scan_all_apps(&custom_dirs);
+            // Pre-warm icons for the top system & StartMenu entries off the UI thread
+            for entry in scanned.iter().take(36) {
+                crate::icon_util::prefetch_app_icon(&entry.target);
+            }
             if let Ok(mut guard) = entries.lock() {
                 *guard = scanned;
             }
@@ -147,6 +211,7 @@ impl AppIndex {
             if let Ok(mut s) = scanning.lock() {
                 *s = false;
             }
+            version.fetch_add(1, Ordering::Relaxed);
             if let Some(w) = waker {
                 w.wake();
             }
@@ -162,8 +227,7 @@ impl AppIndex {
                 .lock()
                 .map(|t| t.elapsed())
                 .unwrap_or(Duration::ZERO);
-            // Debounce watcher bursts (wait >= 3s) or do a periodic 90s check for UWP/Store app installs.
-            (dirty && elapsed >= Duration::from_secs(3)) || elapsed >= Duration::from_secs(90)
+            (dirty && elapsed >= Duration::from_secs(3)) || elapsed >= Duration::from_secs(120)
         };
         if should_scan {
             self.trigger_rescan(waker);
@@ -178,9 +242,22 @@ impl AppIndex {
         self.scanning.lock().map(|g| *g).unwrap_or(false)
     }
 
+    /// Records usage of either an application (`id`) or a plugin (`"plugin:<id>"`) for smart ranking.
     pub fn record_launch(&mut self, id: &str) {
         *self.usage.counts.entry(id.to_string()).or_insert(0) += 1;
-        let _ = crate::save_json("app_usage.json", &self.usage);
+        self.usage.last_used_ms.insert(id.to_string(), now_ms());
+        self.version.fetch_add(1, Ordering::Relaxed);
+        let db = PluginDb::new("rtools-core");
+        let _ = db.set_item("usage_stats", &self.usage);
+    }
+
+    /// Returns the combined frequency + recency ranking boost for any item ID (app or plugin).
+    pub fn usage_boost(&self, id: &str) -> i32 {
+        self.usage.boost_for(id)
+    }
+
+    pub fn usage_count(&self, id: &str) -> u32 {
+        self.usage.count_of(id)
     }
 
     /// Searches indexed applications by Chinese name, Pinyin full/initials, English name, or aliases.
@@ -193,9 +270,9 @@ impl AppIndex {
         let mut results: Vec<(AppEntry, i32)> = Vec::new();
         for entry in guard.iter() {
             if let Some(base) = entry.tokens.score(q) {
-                let freq = self.usage.counts.get(&entry.id).copied().unwrap_or(0) as i32;
-                let boost = (freq * 18).min(220);
-                // When query is empty, show only most-used apps + core system tools
+                let freq = self.usage.count_of(&entry.id);
+                let boost = self.usage.boost_for(&entry.id);
+                // When query is empty, show frequently used apps + core system tools
                 if q.is_empty() && freq == 0 && entry.kind != AppKind::System {
                     continue;
                 }
@@ -210,8 +287,15 @@ impl AppIndex {
 
 impl Default for AppIndex {
     fn default() -> Self {
-        Self::new()
+        Self::new(Vec::new())
     }
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn start_menu_dirs() -> Vec<PathBuf> {
@@ -228,19 +312,26 @@ fn start_menu_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn scan_all_apps() -> Vec<AppEntry> {
+fn scan_all_apps(custom_dirs: &[String]) -> Vec<AppEntry> {
     let mut all = builtin_system_apps();
     let mut seen_names: HashSet<String> = all.iter().map(|a| a.name.to_lowercase()).collect();
 
-    // 1. Start Menu & Desktop shortcuts (.lnk / .url / .appref-ms)
+    // 1. Start Menu & Desktop shortcuts
     for dir in start_menu_dirs() {
         if dir.exists() {
-            scan_shortcuts_recursive(&dir, &mut all, &mut seen_names, 0);
+            scan_shortcuts_recursive(&dir, AppKind::StartMenu, &mut all, &mut seen_names, 0);
         }
     }
 
-    // 2. UWP / Microsoft Store / Windows Start Apps via PowerShell Get-StartApps
-    // Automatically discovers newly installed Store apps & Windows built-in apps!
+    // 2. User-configured custom directories (portable apps / dev tools)
+    for raw in custom_dirs {
+        let p = PathBuf::from(raw.trim());
+        if p.exists() && p.is_dir() {
+            scan_shortcuts_recursive(&p, AppKind::Custom, &mut all, &mut seen_names, 0);
+        }
+    }
+
+    // 3. UWP / Microsoft Store / Windows Start Apps
     for uwp in scan_uwp_start_apps() {
         let key = uwp.name.to_lowercase();
         if !seen_names.contains(&key) {
@@ -254,6 +345,7 @@ fn scan_all_apps() -> Vec<AppEntry> {
 
 fn scan_shortcuts_recursive(
     dir: &Path,
+    kind: AppKind,
     out: &mut Vec<AppEntry>,
     seen: &mut HashSet<String>,
     depth: usize,
@@ -267,7 +359,7 @@ fn scan_shortcuts_recursive(
     for entry in rd.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            scan_shortcuts_recursive(&path, out, seen, depth + 1);
+            scan_shortcuts_recursive(&path, kind.clone(), out, seen, depth + 1);
             continue;
         }
         let ext = path
@@ -313,7 +405,7 @@ fn scan_shortcuts_recursive(
             id: format!("lnk:{full_path}"),
             name: stem.to_string(),
             subtitle: full_path.clone(),
-            kind: AppKind::StartMenu,
+            kind: kind.clone(),
             target: LaunchTarget::ShellPath(full_path),
             tokens: SearchTokens::new(stem, &aliases),
         });
@@ -372,7 +464,9 @@ fn scan_uwp_start_apps() -> Vec<AppEntry> {
         if lower.contains("uninstall") || lower.contains("卸载") {
             continue;
         }
-        let mut aliases = vec![app_id.clone()];
+        // Only add clean semantic aliases — do NOT dump raw GUID/AppID into search tokens
+        // (raw AppIDs contain random hashes/paths that cause false fuzzy matches!)
+        let mut aliases = Vec::new();
         add_common_app_aliases(&name, &mut aliases);
         result.push(AppEntry {
             id: format!("uwp:{app_id}"),
@@ -418,7 +512,6 @@ fn add_common_app_aliases(name: &str, aliases: &mut Vec<String>) {
     }
 }
 
-/// Rich built-in Windows system tools & settings (always available immediately on startup).
 fn builtin_system_apps() -> Vec<AppEntry> {
     let specs: &[(&str, &str, &[&str], &str)] = &[
         ("计算器", "Windows 计算器 (calc)", &["calc", "jsq", "calculator"], "exe:calc.exe"),

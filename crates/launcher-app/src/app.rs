@@ -1,20 +1,27 @@
+use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use cpui::{
-    Align, App, AppControl, Appearance, Bitmap, Color, CursorIcon, IconName, Key, Mods, Options,
-    Shortcut, Ui, Waker, Window,
+    Align, App, AppControl, Bitmap, Color, CursorIcon, IconName, Key, Options, Shortcut, Ui, Waker,
+    Window,
 };
 use cpui_desktop::{
     Event as HotkeyEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
 };
-use launcher_core::app_scanner::{AppEntry, AppIndex, LaunchTarget};
+use launcher_core::app_scanner::{AppEntry, AppIndex};
 use launcher_core::fuzzy::SearchTokens;
 use launcher_core::icon_util;
 use launcher_core::plugin::{
-    BuiltinPlugin, DynamicQueryItem, InstalledDynamicPlugin, PluginCtx,
+    BuiltinPlugin, ContentMatcher, DynamicQueryItem, InstalledDynamicPlugin, PluginCtx,
+};
+use launcher_core::settings::{
+    AccentPreset, AppSettings, AppearanceMode, HotkeyPreset, ShowAnimationMode, WindowPlaceMode,
 };
 use launcher_core::store::{self, RemotePluginEntry, RemoteRegistry, StoreSettings};
 use launcher_core::win_util;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
+
+use crate::settings_ui::SettingsViewState;
+use crate::{rtools_dark_theme, rtools_light_theme, to_cpui_appearance};
 
 use plugin_hosts::HostsPlugin;
 use plugin_json_editor::JsonEditorPlugin;
@@ -23,8 +30,7 @@ use plugin_pulse_search::PulseSearchPlugin;
 use plugin_remote_desktop::RemoteDesktopPlugin;
 use plugin_screen_recorder::ScreenRecorderPlugin;
 
-const WINDOW_WIDTH: f32 = 800.0;
-const GRID_COLS: usize = 9;
+const WINDOW_WIDTH: f32 = 820.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -32,6 +38,7 @@ enum ViewMode {
     BuiltinPlugin(usize),
     DynamicPlugin(usize),
     Store,
+    Settings,
 }
 
 #[derive(Clone)]
@@ -49,27 +56,29 @@ enum GridAction {
     },
     App(AppEntry),
     OpenStore,
+    OpenSettings,
     RescanApps,
 }
 
-/// 2D navigation rows matching ZTools / uTools grid navigation.
+/// 2D navigation rows matching uTools grid navigation.
+#[derive(Clone, Default)]
 struct NavGrid {
-    app_rows: Vec<Vec<GridAction>>,
-    plugin_rows: Vec<Vec<GridAction>>,
-    total_apps: usize,
+    primary_rows: Vec<Vec<GridAction>>,
+    secondary_rows: Vec<Vec<GridAction>>,
+    total_primary: usize,
 }
 
 impl NavGrid {
     fn total_rows(&self) -> usize {
-        self.app_rows.len() + self.plugin_rows.len()
+        self.primary_rows.len() + self.secondary_rows.len()
     }
 
     fn row_at(&self, r: usize) -> Option<&[GridAction]> {
-        if r < self.app_rows.len() {
-            Some(&self.app_rows[r])
+        if r < self.primary_rows.len() {
+            Some(&self.primary_rows[r])
         } else {
-            self.plugin_rows
-                .get(r - self.app_rows.len())
+            self.secondary_rows
+                .get(r - self.primary_rows.len())
                 .map(|v| v.as_slice())
         }
     }
@@ -135,8 +144,19 @@ impl NavGrid {
     }
 }
 
+#[derive(PartialEq, Eq, Default)]
+struct GridCacheKey {
+    query: String,
+    expanded: bool,
+    app_version: u64,
+    dynamic_version: u64,
+    grid_cols: usize,
+    disabled_sig: Vec<String>,
+}
+
 struct DetachedPluginWindow {
     window: Window,
+    hwnd_configured: bool,
     plugin: Box<dyn BuiltinPlugin>,
     sub_query: String,
     pinned: bool,
@@ -153,30 +173,50 @@ enum StoreBgEvent {
 pub struct RToolsApp {
     instance: Option<SingleInstance>,
     shortcuts: Option<GlobalShortcuts>,
+    registered_hotkey: HotkeyPreset,
     tray: Option<Tray>,
     desktop_initialized: bool,
     logo_bitmap: Bitmap,
 
-    // Theme & main window state
-    dark_mode: bool,
+    // Persistent user settings & Settings UI state
+    settings: AppSettings,
+    settings_view: SettingsViewState,
+    applied_accent: AccentPreset,
+    applied_appearance: AppearanceMode,
+
+    // Native HWND & silky show/hide state
+    main_hwnd: Option<isize>,
     main_pinned: bool,
-    menu_open: bool,
     last_window_height: f32,
     input_press_origin: Option<(f32, f32)>,
+    hidden_at: Option<Instant>,
+    shown_at: Option<Instant>,
+    fade_in_start: Option<Instant>,
+    pending_reposition: bool,
+    was_window_focused: bool,
 
-    // Core search & apps
+    // Core search & cached NavGrid
     app_index: AppIndex,
     query: String,
     sub_query: String,
     sel_row: usize,
     sel_col: usize,
     apps_expanded: bool,
+    grid_cache_key: GridCacheKey,
+    grid_cache: NavGrid,
+    grid_cache_valid: bool,
+
+    // Precomputed static action search tokens (zero per-frame allocation!)
+    store_tokens: SearchTokens,
+    settings_tokens: SearchTokens,
+    rescan_tokens: SearchTokens,
 
     // Built-in & external dynamic plugins
     plugins: Vec<Box<dyn BuiltinPlugin>>,
     plugin_tokens: Vec<SearchTokens>,
     dynamic_plugins: Vec<InstalledDynamicPlugin>,
     dynamic_tokens: Vec<SearchTokens>,
+    dynamic_version: u64,
     dynamic_items: Vec<DynamicQueryItem>,
     dynamic_selected: usize,
     dynamic_last_query: String,
@@ -200,10 +240,14 @@ pub struct RToolsApp {
     toast: Option<(String, Instant)>,
     want_hide_window: bool,
     want_focus_input: bool,
+    want_hotkey_reload: bool,
 }
 
 impl RToolsApp {
-    pub fn new(instance: Option<SingleInstance>) -> Self {
+    pub fn new(instance: Option<SingleInstance>, mut settings: AppSettings) -> Self {
+        // Sync auto_start flag with actual Windows Registry state on boot
+        settings.auto_start = win_util::is_auto_start_enabled();
+
         let plugins = create_all_builtin_plugins();
         let plugin_tokens: Vec<SearchTokens> = plugins
             .iter()
@@ -219,27 +263,83 @@ impl RToolsApp {
         let store_settings: StoreSettings = launcher_core::load_json("store_settings.json");
         let (store_tx, store_rx) = mpsc::channel();
 
+        let store_tokens = SearchTokens::new(
+            "插件应用市场",
+            &[
+                "store".into(),
+                "market".into(),
+                "plugin".into(),
+                "插件".into(),
+                "插件市场".into(),
+                "下载".into(),
+                "市场".into(),
+            ],
+        );
+        let settings_tokens = SearchTokens::new(
+            "偏好设置",
+            &[
+                "settings".into(),
+                "config".into(),
+                "preference".into(),
+                "设置".into(),
+                "偏好设置".into(),
+                "云同步".into(),
+                "快捷键".into(),
+                "主题".into(),
+            ],
+        );
+        let rescan_tokens = SearchTokens::new(
+            "刷新应用索引",
+            &[
+                "refresh".into(),
+                "rescan".into(),
+                "扫描".into(),
+                "刷新应用".into(),
+            ],
+        );
+
+        let app_index = AppIndex::new(settings.custom_scan_dirs.clone());
+        let registered_hotkey = settings.hotkey;
+        let applied_accent = settings.accent;
+        let applied_appearance = settings.appearance;
+
         Self {
             instance,
             shortcuts: None,
+            registered_hotkey,
             tray: None,
             desktop_initialized: false,
             logo_bitmap: icon_util::generate_rtools_bitmap(48),
-            dark_mode: true,
+            settings,
+            settings_view: SettingsViewState::new(),
+            applied_accent,
+            applied_appearance,
+            main_hwnd: None,
             main_pinned: false,
-            menu_open: false,
-            last_window_height: 440.0,
+            last_window_height: 460.0,
             input_press_origin: None,
-            app_index: AppIndex::new(),
+            hidden_at: None,
+            shown_at: Some(Instant::now()),
+            fade_in_start: None,
+            pending_reposition: false,
+            was_window_focused: true,
+            app_index,
             query: String::new(),
             sub_query: String::new(),
             sel_row: 0,
             sel_col: 0,
             apps_expanded: false,
+            grid_cache_key: GridCacheKey::default(),
+            grid_cache: NavGrid::default(),
+            grid_cache_valid: false,
+            store_tokens,
+            settings_tokens,
+            rescan_tokens,
             plugins,
             plugin_tokens,
             dynamic_plugins,
             dynamic_tokens,
+            dynamic_version: 1,
             dynamic_items: Vec::new(),
             dynamic_selected: 0,
             dynamic_last_query: String::new(),
@@ -249,12 +349,21 @@ impl RToolsApp {
             store_settings,
             remote_registry: None,
             store_loading: false,
-            store_status: "支持 Cloudflare R2 (r2.dev) / Cloudflare Pages / GitHub Raw + jsDelivr / Gitee 免费插件源".to_string(),
+            store_status: "支持 Cloudflare R2 / Cloudflare Pages / GitHub Raw + jsDelivr / Gitee 免费插件源".to_string(),
             store_tx,
             store_rx,
             toast: None,
             want_hide_window: false,
             want_focus_input: true,
+            want_hotkey_reload: false,
+        }
+    }
+
+    fn is_dark_effective(&self) -> bool {
+        match self.settings.appearance {
+            AppearanceMode::Dark => true,
+            AppearanceMode::Light => false,
+            AppearanceMode::System => true,
         }
     }
 
@@ -262,20 +371,36 @@ impl RToolsApp {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
     }
 
+    fn invalidate_grid(&mut self) {
+        self.grid_cache_valid = false;
+    }
+
+    fn register_global_hotkey(&mut self, waker: Waker) {
+        self.shortcuts = None;
+        if let Ok(gs) = GlobalShortcuts::new("io.rtools.launcher") {
+            let sc = self.settings.hotkey.to_shortcut();
+            let _ = gs.register(sc, "显示/隐藏 RTools 启动器");
+            gs.wake_with(waker);
+            self.shortcuts = Some(gs);
+            self.registered_hotkey = self.settings.hotkey;
+        }
+    }
+
     fn enter_builtin(&mut self, idx: usize, initial_query: &str, waker: Option<Waker>) {
         self.leave_current_plugin();
         if idx < self.plugins.len() {
+            let meta = self.plugins[idx].meta();
+            self.app_index.record_launch(&format!("plugin:{}", meta.id));
             self.mode = ViewMode::BuiltinPlugin(idx);
             self.sub_query = initial_query.to_string();
-            self.menu_open = false;
-            let mut ctx = PluginCtx::new(waker, self.dark_mode);
+            let mut ctx = PluginCtx::for_plugin(meta.id, waker, self.is_dark_effective());
             self.plugins[idx].on_enter(initial_query, &mut ctx);
             self.apply_host_actions(ctx);
             self.want_focus_input = true;
         }
     }
 
-    /// Detaches the active plugin into its own independent floating window AND hides the main launcher window (just like uTools!).
+    /// Detaches the active plugin into its own independent floating window AND hides the main launcher window.
     fn detach_builtin(&mut self, idx: usize, ui: &mut Ui<'_>) {
         if idx >= self.plugins.len() {
             return;
@@ -284,17 +409,17 @@ impl RToolsApp {
         let initial_q = self.sub_query.clone();
         let current_pos = ui.window_position();
 
-        // Exit inside main launcher, reset to clean Home, and hide the original main window!
         self.leave_current_plugin();
         self.query.clear();
         self.sel_row = 0;
         self.sel_col = 0;
+        self.invalidate_grid();
         self.want_hide_window = true;
 
         let Some(mut plugin) = create_builtin_plugin_by_id(meta.id) else {
             return;
         };
-        let mut ctx = PluginCtx::new(Some(ui.waker()), self.dark_mode);
+        let mut ctx = PluginCtx::for_plugin(meta.id, Some(ui.waker()), self.is_dark_effective());
         plugin.on_enter(&initial_q, &mut ctx);
 
         let win_id = self.next_detached_id;
@@ -302,8 +427,8 @@ impl RToolsApp {
         let window = Window::named(("rtools-detached", win_id));
 
         let mut opts = Options::new(format!("{} - RTools", meta.name))
-            .size(820, 560)
-            .min_size(600, 380)
+            .size(860, 590)
+            .min_size(640, 420)
             .decorations(false)
             .icon(icon_util::get_plugin_bitmap(meta.id));
         if let Some((x, y)) = current_pos {
@@ -313,6 +438,7 @@ impl RToolsApp {
 
         self.detached_windows.push(DetachedPluginWindow {
             window,
+            hwnd_configured: false,
             plugin,
             sub_query: initial_q,
             pinned: false,
@@ -328,9 +454,10 @@ impl RToolsApp {
     fn enter_dynamic(&mut self, idx: usize, initial_query: &str) {
         self.leave_current_plugin();
         if idx < self.dynamic_plugins.len() {
+            let pid = self.dynamic_plugins[idx].manifest.id.clone();
+            self.app_index.record_launch(&format!("dyn:{pid}"));
             self.mode = ViewMode::DynamicPlugin(idx);
             self.sub_query = initial_query.to_string();
-            self.menu_open = false;
             self.dynamic_last_query.clear();
             self.dynamic_items.clear();
             self.dynamic_selected = 0;
@@ -377,10 +504,19 @@ impl RToolsApp {
             self.sub_query = sq;
         }
         if ctx.actions.toggle_theme {
-            self.dark_mode = !self.dark_mode;
+            self.settings.appearance = match self.settings.appearance {
+                AppearanceMode::Light => AppearanceMode::Dark,
+                _ => AppearanceMode::Light,
+            };
+            let _ = self.settings.save();
+        }
+        if ctx.actions.open_settings {
+            self.leave_current_plugin();
+            self.mode = ViewMode::Settings;
         }
         if ctx.actions.close_plugin {
             self.leave_current_plugin();
+            self.want_focus_input = true;
         }
         if ctx.actions.hide_window {
             self.leave_current_plugin();
@@ -393,31 +529,20 @@ impl RToolsApp {
             return;
         }
         self.desktop_initialized = true;
-
-        if let Ok(gs) = GlobalShortcuts::new("io.rtools.launcher") {
-            let alt_space = Shortcut {
-                mods: Mods {
-                    alt: true,
-                    ..Mods::default()
-                },
-                key: Key::Space.into(),
-            };
-            let _ = gs.register(alt_space, "显示/隐藏 RTools 启动器");
-            gs.wake_with(app.waker());
-            self.shortcuts = Some(gs);
-        }
+        self.register_global_hotkey(app.waker());
 
         let icon = icon_util::generate_rtools_bitmap(32);
         if let Ok(tray) = Tray::new("io.rtools.launcher", &icon) {
             let menu = TrayMenu::new()
-                .item(TrayItem::new("toggle", "显示 / 隐藏 RTools (Alt+Space)"))
-                .item(TrayItem::new("store", "插件应用市场（远程下载）"))
+                .item(TrayItem::new("toggle", "显示 / 隐藏 RTools"))
+                .item(TrayItem::new("settings", "偏好设置与云同步…"))
+                .item(TrayItem::new("store", "插件应用市场"))
                 .item(TrayItem::new("rescan", "刷新系统应用索引"))
                 .separator()
                 .item(TrayItem::new("theme", "切换深色 / 浅色外观"))
                 .separator()
                 .item(TrayItem::new("quit", "退出 RTools"));
-            tray.set_tooltip("RTools · 轻量极速桌面启动器 (Alt+Space)");
+            tray.set_tooltip("RTools · 轻量极速桌面启动器");
             tray.set_menu(&menu);
             tray.wake_with(app.waker());
             self.tray = Some(tray);
@@ -428,53 +553,225 @@ impl RToolsApp {
         }
     }
 
-    /// Builds the 2D uTools/ZTools grid (`搜索结果` + `匹配结果`) with 9 columns per row.
-    fn build_nav_grid(&self) -> NavGrid {
-        let q = self.query.trim();
-        let mut app_items: Vec<GridAction> = Vec::new();
-        let mut plugin_scored: Vec<(i32, GridAction)> = Vec::new();
-
-        let app_limit = if q.is_empty() { 18 } else { 72 };
-        for (entry, _score) in self.app_index.search(q, app_limit) {
-            app_items.push(GridAction::App(entry));
-        }
-
-        for (i, plugin) in self.plugins.iter().enumerate() {
-            let meta = plugin.meta();
-            if q.is_empty() {
-                plugin_scored.push((
-                    500 - i as i32,
-                    GridAction::BuiltinPlugin {
-                        index: i,
-                        id: meta.id,
-                        name: meta.name.to_string(),
-                        initial_query: String::new(),
-                        badge_tag: None,
-                    },
-                ));
-            } else if let Some(s) = self.plugin_tokens[i].score(q) {
-                plugin_scored.push((
-                    s + 100,
-                    GridAction::BuiltinPlugin {
-                        index: i,
-                        id: meta.id,
-                        name: meta.name.to_string(),
-                        initial_query: String::new(),
-                        badge_tag: None,
-                    },
-                ));
+    fn prepare_show_main(&mut self, app: &mut AppControl<'_>) {
+        // Auto-clear search query if hidden longer than configured delay
+        if let Some(hidden_at) = self.hidden_at.take() {
+            let delay = self.settings.clear_query_delay_secs;
+            if delay != u32::MAX && hidden_at.elapsed().as_secs() >= delay as u64 {
+                self.query.clear();
+                self.sel_row = 0;
+                self.sel_col = 0;
+                self.apps_expanded = false;
+                self.invalidate_grid();
             }
         }
 
+        if self.settings.show_animation == ShowAnimationMode::SmoothFade {
+            if let Some(hwnd) = self.main_hwnd {
+                win_util::set_window_alpha(hwnd, 96, false);
+            }
+            self.fade_in_start = Some(Instant::now());
+        } else {
+            self.fade_in_start = None;
+        }
+
+        self.ensure_nav_grid();
+        self.shown_at = Some(Instant::now());
+        self.pending_reposition = true;
+        app.show_window(Window::MAIN);
+        app.focus_window(Window::MAIN);
+        if let Some(hwnd) = self.main_hwnd {
+            win_util::force_focus_hwnd(hwnd);
+        }
+        self.want_focus_input = true;
+    }
+
+    fn perform_hide_main(&mut self, app: &mut AppControl<'_>) {
+        self.hidden_at = Some(Instant::now());
+        self.fade_in_start = None;
+        self.was_window_focused = false;
+        if let Some(hwnd) = self.main_hwnd {
+            win_util::set_window_alpha(hwnd, 255, true);
+        }
+        app.hide_window(Window::MAIN);
+    }
+
+    /// Rebuilds the cached `NavGrid` ONLY when query, app index, settings, or expansion state changes.
+    fn ensure_nav_grid(&mut self) {
+        let cols = self.settings.grid_cols.clamp(6, 10);
+        let key = GridCacheKey {
+            query: self.query.clone(),
+            expanded: self.apps_expanded,
+            app_version: self.app_index.version(),
+            dynamic_version: self.dynamic_version,
+            grid_cols: cols,
+            disabled_sig: self.settings.disabled_plugins.clone(),
+        };
+        if self.grid_cache_valid && self.grid_cache_key == key {
+            return;
+        }
+        self.grid_cache = self.compute_nav_grid(cols);
+        self.grid_cache_key = key;
+        self.grid_cache_valid = true;
+    }
+
+    /// Smart unified ranking engine (uTools-grade):
+    /// - When query is non-empty: merges plugins (keyword + smart ContentMatcher), dynamic plugins,
+    ///   apps, and built-in commands into ONE unified score-sorted "最佳匹配" grid so e.g. typing
+    ///   `json` ALWAYS puts `JSON 编辑器` at #1, and pasting `{"a":1}` auto-detects `JSON 编辑器` at #1!
+    /// - Fallback plugins (`OverFallback`, e.g. Pulse Search) stay cleanly in the secondary "更多匹配" section.
+    fn compute_nav_grid(&self, cols: usize) -> NavGrid {
+        let q = self.query.trim();
+
+        if q.is_empty() {
+            // Empty query: Section 1 = 常用推荐 (frequently used apps + plugins), Section 2 = 插件与工具
+            let mut top_scored: Vec<(i32, GridAction)> = Vec::new();
+            for (entry, score) in self.app_index.search("", 24) {
+                top_scored.push((score, GridAction::App(entry)));
+            }
+            for (i, plugin) in self.plugins.iter().enumerate() {
+                let meta = plugin.meta();
+                if self.settings.is_plugin_disabled(meta.id) {
+                    continue;
+                }
+                let usage_key = format!("plugin:{}", meta.id);
+                if self.app_index.usage_count(&usage_key) > 0 {
+                    let boost = self.app_index.usage_boost(&usage_key);
+                    top_scored.push((
+                        boost + 120,
+                        GridAction::BuiltinPlugin {
+                            index: i,
+                            id: meta.id,
+                            name: meta.name.to_string(),
+                            initial_query: String::new(),
+                            badge_tag: None,
+                        },
+                    ));
+                }
+            }
+            top_scored.sort_by(|a, b| b.0.cmp(&a.0));
+            let primary_items: Vec<GridAction> = top_scored.into_iter().map(|(_, a)| a).collect();
+
+            let mut secondary_items: Vec<GridAction> = Vec::new();
+            for (i, plugin) in self.plugins.iter().enumerate() {
+                let meta = plugin.meta();
+                if self.settings.is_plugin_disabled(meta.id) {
+                    continue;
+                }
+                secondary_items.push(GridAction::BuiltinPlugin {
+                    index: i,
+                    id: meta.id,
+                    name: meta.name.to_string(),
+                    initial_query: String::new(),
+                    badge_tag: None,
+                });
+            }
+            for (i, dp) in self.dynamic_plugins.iter().enumerate() {
+                secondary_items.push(GridAction::DynamicPlugin {
+                    index: i,
+                    name: dp.manifest.name.clone(),
+                });
+            }
+            secondary_items.push(GridAction::OpenStore);
+            secondary_items.push(GridAction::OpenSettings);
+
+            let total_primary = primary_items.len();
+            let visible = if self.apps_expanded {
+                total_primary
+            } else {
+                total_primary.min(cols * 2)
+            };
+            return NavGrid {
+                primary_rows: primary_items[..visible]
+                    .chunks(cols)
+                    .map(|c| c.to_vec())
+                    .collect(),
+                secondary_rows: secondary_items.chunks(cols).map(|c| c.to_vec()).collect(),
+                total_primary,
+            };
+        }
+
+        // Non-empty query: UNIFIED smart scoring across plugins + apps + built-in actions!
+        let mut primary_scored: Vec<(i32, GridAction)> = Vec::new();
+        let mut fallback_items: Vec<GridAction> = Vec::new();
+        let mut matched_plugin_ids: Vec<&'static str> = Vec::new();
+
+        // 1. Built-in plugins (keyword match + uTools-style ContentMatcher smart detection)
+        for (i, plugin) in self.plugins.iter().enumerate() {
+            let meta = plugin.meta();
+            if self.settings.is_plugin_disabled(meta.id) {
+                continue;
+            }
+            let usage_boost = self.app_index.usage_boost(&format!("plugin:{}", meta.id));
+
+            // Check explicit content matchers (JSON payload, IP:port, Hosts line)
+            let mut content_best: Option<(i32, Option<&'static str>)> = None;
+            let mut has_over_fallback = false;
+            for matcher in meta.matchers {
+                if *matcher == ContentMatcher::OverFallback {
+                    has_over_fallback = true;
+                    continue;
+                }
+                if let Some(ms) = matcher.match_score(q) {
+                    let tag = match matcher {
+                        ContentMatcher::JsonPayload => Some("JSON"),
+                        ContentMatcher::IpOrHostPort => Some("RDP"),
+                        ContentMatcher::HostsRule => Some("Hosts"),
+                        ContentMatcher::OverFallback => None,
+                    };
+                    if content_best.is_none_or(|(best, _)| ms > best) {
+                        content_best = Some((ms, tag));
+                    }
+                }
+            }
+
+            let kw_score = self.plugin_tokens[i].score(q);
+
+            if let Some((cs, tag)) = content_best
+                && cs >= kw_score.unwrap_or(0)
+            {
+                matched_plugin_ids.push(meta.id);
+                primary_scored.push((
+                    cs + usage_boost + 80,
+                    GridAction::BuiltinPlugin {
+                        index: i,
+                        id: meta.id,
+                        name: meta.name.to_string(),
+                        initial_query: q.to_string(),
+                        badge_tag: tag,
+                    },
+                ));
+            } else if let Some(ks) = kw_score {
+                matched_plugin_ids.push(meta.id);
+                // Give exact/prefix plugin keywords a clear priority boost so e.g. "json" -> JSON Editor #1
+                let plugin_priority = if ks >= 900 { 70 } else { 30 };
+                primary_scored.push((
+                    ks + usage_boost + plugin_priority,
+                    GridAction::BuiltinPlugin {
+                        index: i,
+                        id: meta.id,
+                        name: meta.name.to_string(),
+                        initial_query: String::new(),
+                        badge_tag: None,
+                    },
+                ));
+            } else if has_over_fallback {
+                fallback_items.push(GridAction::BuiltinPlugin {
+                    index: i,
+                    id: meta.id,
+                    name: meta.name.to_string(),
+                    initial_query: q.to_string(),
+                    badge_tag: Some("搜全盘"),
+                });
+            }
+        }
+
+        // 2. Installed dynamic external plugins
         for (i, dp) in self.dynamic_plugins.iter().enumerate() {
-            if q.is_empty() || self.dynamic_tokens[i].score(q).is_some() {
-                let s = if q.is_empty() {
-                    420 - i as i32
-                } else {
-                    self.dynamic_tokens[i].score(q).unwrap_or(0) + 90
-                };
-                plugin_scored.push((
-                    s,
+            if let Some(ks) = self.dynamic_tokens[i].score(q) {
+                let boost = self.app_index.usage_boost(&format!("dyn:{}", dp.manifest.id));
+                primary_scored.push((
+                    ks + boost + 40,
                     GridAction::DynamicPlugin {
                         index: i,
                         name: dp.manifest.name.clone(),
@@ -483,102 +780,133 @@ impl RToolsApp {
             }
         }
 
-        let store_tokens = SearchTokens::new(
-            "插件应用市场",
-            &[
-                "store".into(),
-                "market".into(),
-                "plugin".into(),
-                "插件".into(),
-                "下载".into(),
-                "市场".into(),
-            ],
-        );
-        if q.is_empty() || store_tokens.score(q).is_some() {
-            plugin_scored.push((300, GridAction::OpenStore));
+        // 3. Indexed system, Start Menu, UWP, and custom apps
+        for (entry, score) in self.app_index.search(q, 54) {
+            primary_scored.push((score, GridAction::App(entry)));
         }
 
-        let rescan_tokens = SearchTokens::new(
-            "刷新应用",
-            &["refresh".into(), "rescan".into(), "扫描".into()],
-        );
-        if !q.is_empty() && rescan_tokens.score(q).is_some() {
-            plugin_scored.push((280, GridAction::RescanApps));
+        // 4. Built-in host commands (Settings / Store / Rescan)
+        if let Some(s) = self.settings_tokens.score(q) {
+            primary_scored.push((s + 35, GridAction::OpenSettings));
+        }
+        if let Some(s) = self.store_tokens.score(q) {
+            primary_scored.push((s + 35, GridAction::OpenStore));
+        }
+        if let Some(s) = self.rescan_tokens.score(q) {
+            primary_scored.push((s + 20, GridAction::RescanApps));
         }
 
-        plugin_scored.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut plugin_items: Vec<GridAction> = plugin_scored.into_iter().map(|(_, a)| a).collect();
+        primary_scored.sort_by(|a, b| b.0.cmp(&a.0));
+        let primary_items: Vec<GridAction> = primary_scored.into_iter().map(|(_, a)| a).collect();
 
-        if !q.is_empty() {
-            let already_pulse = plugin_items.iter().any(|x| {
-                matches!(x, GridAction::BuiltinPlugin { id: "pulse-search", .. })
-            });
-            if !already_pulse {
-                plugin_items.insert(
-                    0,
-                    GridAction::BuiltinPlugin {
-                        index: 0,
-                        id: "pulse-search",
-                        name: "Pulse 全盘搜索".to_string(),
-                        initial_query: q.to_string(),
-                        badge_tag: None,
-                    },
-                );
-            }
-            if !plugin_items.iter().any(|x| matches!(x, GridAction::OpenStore)) {
-                plugin_items.push(GridAction::OpenStore);
-            }
+        // Secondary fallback row: Pulse Search (if not already in primary) + Plugin Store
+        if !matched_plugin_ids.contains(&"pulse-search")
+            && !fallback_items
+                .iter()
+                .any(|x| matches!(x, GridAction::BuiltinPlugin { id: "pulse-search", .. }))
+            && !self.settings.is_plugin_disabled("pulse-search")
+            && let Some(idx) = self.plugins.iter().position(|p| p.meta().id == "pulse-search")
+        {
+            fallback_items.insert(
+                0,
+                GridAction::BuiltinPlugin {
+                    index: idx,
+                    id: "pulse-search",
+                    name: "Pulse 全盘搜索".to_string(),
+                    initial_query: q.to_string(),
+                    badge_tag: Some("搜文件"),
+                },
+            );
+        }
+        if !primary_items
+            .iter()
+            .any(|x| matches!(x, GridAction::OpenStore))
+        {
+            fallback_items.push(GridAction::OpenStore);
         }
 
-        let total_apps = app_items.len();
-        let visible_app_count = if self.apps_expanded {
-            total_apps
+        let total_primary = primary_items.len();
+        let visible_primary = if self.apps_expanded {
+            total_primary
         } else {
-            total_apps.min(GRID_COLS * 2)
+            total_primary.min(cols * 2)
         };
-        let app_rows: Vec<Vec<GridAction>> = app_items[..visible_app_count]
-            .chunks(GRID_COLS)
-            .map(|c| c.to_vec())
-            .collect();
-        let plugin_rows: Vec<Vec<GridAction>> = plugin_items
-            .chunks(GRID_COLS)
-            .map(|c| c.to_vec())
-            .collect();
 
         NavGrid {
-            app_rows,
-            plugin_rows,
-            total_apps,
+            primary_rows: primary_items[..visible_primary]
+                .chunks(cols)
+                .map(|c| c.to_vec())
+                .collect(),
+            secondary_rows: fallback_items.chunks(cols).map(|c| c.to_vec()).collect(),
+            total_primary,
         }
     }
 
-    fn sync_main_window_height(&mut self, ui: &mut Ui<'_>, grid: Option<&NavGrid>) {
-        let target: f32 = match self.mode {
+    fn compute_target_height(&self) -> f32 {
+        match self.mode {
             ViewMode::Home => {
-                let mut h = 58.0; // top search bar
-                if self.menu_open {
-                    h += 40.0;
+                let mut h = 58.0;
+                let g = &self.grid_cache;
+                if !g.primary_rows.is_empty() {
+                    h += 30.0 + (g.primary_rows.len().min(3) as f32) * 86.0;
                 }
-                if let Some(g) = grid {
-                    if !g.app_rows.is_empty() {
-                        h += 32.0 + (g.app_rows.len().min(3) as f32) * 86.0;
-                    }
-                    if !g.plugin_rows.is_empty() {
-                        h += 34.0 + (g.plugin_rows.len().min(2) as f32) * 86.0;
-                    }
-                    h += 18.0;
+                if !g.secondary_rows.is_empty() {
+                    h += 32.0 + (g.secondary_rows.len().min(2) as f32) * 86.0;
                 }
+                h += 16.0;
                 if self.toast.is_some() {
-                    h += 30.0;
+                    h += 32.0;
                 }
                 h.clamp(220.0, 560.0)
             }
-            ViewMode::BuiltinPlugin(_) | ViewMode::DynamicPlugin(_) | ViewMode::Store => 556.0,
-        };
+            ViewMode::Settings => 580.0,
+            ViewMode::BuiltinPlugin(_) | ViewMode::DynamicPlugin(_) | ViewMode::Store => 576.0,
+        }
+    }
 
+    fn sync_main_window_height(&mut self, ui: &mut Ui<'_>) {
+        let target = self.compute_target_height();
         if (target - self.last_window_height).abs() >= 4.0 {
             self.last_window_height = target;
             ui.set_window_size(WINDOW_WIDTH, target);
+        }
+    }
+
+    fn apply_window_placement(&mut self, ui: &mut Ui<'_>) {
+        if !self.pending_reposition {
+            return;
+        }
+        self.pending_reposition = false;
+        match self.settings.window_place {
+            WindowPlaceMode::CursorScreenCenter => {
+                if let Some((mx, my, mw, mh)) = win_util::cursor_monitor_work_area() {
+                    let scale = ui
+                        .window_monitor()
+                        .map(|m| m.scale)
+                        .unwrap_or(1.0)
+                        .max(1.0);
+                    let log_x = mx as f32 / scale;
+                    let log_y = my as f32 / scale;
+                    let log_w = mw as f32 / scale;
+                    let log_h = mh as f32 / scale;
+                    let target_x = log_x + ((log_w - WINDOW_WIDTH) * 0.5).max(16.0);
+                    let target_y = log_y + (log_h * 0.18).clamp(48.0, 220.0);
+                    ui.set_window_position(target_x, target_y);
+                }
+            }
+            WindowPlaceMode::PrimaryCenter => {
+                if let Some(m) = ui.monitors().iter().find(|m| m.primary).or_else(|| ui.monitors().first()) {
+                    let area = m.work_area;
+                    let target_x = area.x + ((area.w - WINDOW_WIDTH) * 0.5).max(16.0);
+                    let target_y = area.y + (area.h * 0.18).clamp(48.0, 220.0);
+                    ui.set_window_position(target_x, target_y);
+                }
+            }
+            WindowPlaceMode::RememberLast => {
+                if let Some((lx, ly)) = self.settings.last_window_pos {
+                    ui.set_window_position(lx as f32, ly as f32);
+                }
+            }
         }
     }
 
@@ -602,6 +930,7 @@ impl RToolsApp {
                         self.apps_expanded = false;
                         self.sel_row = 0;
                         self.sel_col = 0;
+                        self.invalidate_grid();
                         self.want_hide_window = true;
                     }
                     Err(e) => self.show_toast(e),
@@ -610,6 +939,10 @@ impl RToolsApp {
             GridAction::OpenStore => {
                 self.leave_current_plugin();
                 self.mode = ViewMode::Store;
+            }
+            GridAction::OpenSettings => {
+                self.leave_current_plugin();
+                self.mode = ViewMode::Settings;
             }
             GridAction::RescanApps => {
                 self.app_index.trigger_rescan(waker);
@@ -650,219 +983,171 @@ impl RToolsApp {
     fn reload_dynamic_plugins(&mut self) {
         self.dynamic_plugins = store::load_installed_dynamic_plugins();
         self.dynamic_tokens = build_dynamic_tokens(&self.dynamic_plugins);
+        self.dynamic_version += 1;
+        self.invalidate_grid();
     }
 
-    /// Renders a single uTools-style 9-column icon tile (`82 x 82`) with pointer cursor & real icons.
+    /// Renders a single uTools-style icon tile with ZERO double-background hover flicker!
+    /// - Selected tile: clean single solid selection fill, NO conflicting `.hover(...)` overlay.
+    /// - Unselected tile: NO `0x000000(alpha=0)` transparent black fill (which caused dark-flash
+    ///   interpolation in cpui); clean transparent `None` -> single subtle hover tint!
     fn render_grid_tile(
         ui: &mut Ui<'_>,
         action: &GridAction,
         selected: bool,
-        dark_mode: bool,
-    ) -> (bool, bool) {
-        let tile_bg = if selected {
-            if dark_mode {
-                Color::hex(0x4b4b52)
-            } else {
-                Color::hex(0xdbeafe)
-            }
+        tile_w: f32,
+        waker: Option<Waker>,
+    ) -> bool {
+        let t = ui.theme();
+        let dark = t.is_dark();
+
+        let sel_bg = if dark {
+            t.accent.alpha(0.24)
         } else {
-            Color::hex(0x000000).alpha(0.0)
+            t.accent.alpha(0.14)
         };
-        let hover_bg = if selected {
-            tile_bg
-        } else if dark_mode {
-            Color::hex(0x3a3a40)
+        let hover_bg = if dark {
+            Color::hex(0x3a3a42)
         } else {
-            Color::hex(0xeceef2)
+            Color::hex(0xeaeef5)
         };
         let label_color = if selected {
-            if dark_mode {
-                Color::hex(0xf59e0b)
+            if dark {
+                Color::hex(0xf8fafc)
             } else {
-                Color::hex(0x1d4ed8)
+                t.accent
             }
-        } else if dark_mode {
-            Color::hex(0xdcdce2)
         } else {
-            Color::hex(0x1f2937)
+            t.foreground
         };
 
-        let (_, resp) = ui
+        let mut col = ui
             .column()
-            .w(82)
+            .w(tile_w)
             .h(82)
-            .px(3)
+            .px(4)
             .py(7)
             .gap(6)
             .rounded_lg()
-            .bg(tile_bg)
-            .hover(|s| s.bg(hover_bg))
             .items_center()
-            .justify_center()
-            .children_with_response(|ui| match action {
-                GridAction::App(entry) => {
-                    let bmp = resolve_app_bitmap(entry);
-                    if let Some(ref b) = bmp {
-                        ui.image(b).size(36, 36);
-                    } else {
-                        let fallback = icon_util::get_plugin_bitmap("store");
-                        ui.image(&fallback).size(34, 34);
-                    }
-                    ui.text(truncate_chars(&entry.name, 7))
-                        .text_sm()
-                        .text_color(label_color)
-                        .text_align(Align::Center)
-                        .truncate();
+            .justify_center();
+
+        if selected {
+            col = col.bg(sel_bg).border(1.0, t.accent.alpha(0.45));
+        } else {
+            col = col.hover(|s| s.bg(hover_bg));
+        }
+
+        let (_, resp) = col.children_with_response(|ui| match action {
+            GridAction::App(entry) => {
+                if let Some(ref b) = icon_util::get_app_icon_nonblocking(&entry.target, waker) {
+                    ui.image(b).size(36, 36);
+                } else {
+                    let fallback = icon_util::get_plugin_bitmap("store");
+                    ui.image(&fallback).size(34, 34);
                 }
-                GridAction::BuiltinPlugin {
-                    id,
-                    name,
-                    badge_tag,
-                    ..
-                } => {
-                    let bmp = icon_util::get_plugin_bitmap(id);
-                    ui.image(&bmp).size(36, 36);
-                    let label = if let Some(tag) = badge_tag {
-                        format!("{} ({tag})", truncate_chars(name, 5))
-                    } else {
-                        truncate_chars(name, 7)
-                    };
-                    ui.text(label)
-                        .text_sm()
-                        .text_color(label_color)
-                        .text_align(Align::Center)
-                        .truncate();
-                }
-                GridAction::DynamicPlugin { name, .. } => {
-                    let bmp = icon_util::get_plugin_bitmap("store");
-                    ui.image(&bmp).size(36, 36);
-                    ui.text(truncate_chars(name, 7))
-                        .text_sm()
-                        .text_color(label_color)
-                        .text_align(Align::Center)
-                        .truncate();
-                }
-                GridAction::OpenStore => {
-                    let bmp = icon_util::get_plugin_bitmap("store");
-                    ui.image(&bmp).size(36, 36);
-                    ui.text("插件应用市场")
-                        .text_sm()
-                        .text_color(label_color)
-                        .text_align(Align::Center)
-                        .truncate();
-                }
-                GridAction::RescanApps => {
-                    let bmp = icon_util::get_plugin_bitmap("rescan");
-                    ui.image(&bmp).size(36, 36);
-                    ui.text("刷新应用")
-                        .text_sm()
-                        .text_color(label_color)
-                        .text_align(Align::Center)
-                        .truncate();
-                }
-            });
+                ui.text(truncate_chars(&entry.name, 7))
+                    .text_sm()
+                    .text_color(label_color)
+                    .text_align(Align::Center)
+                    .truncate();
+            }
+            GridAction::BuiltinPlugin {
+                id,
+                name,
+                badge_tag,
+                ..
+            } => {
+                let bmp = icon_util::get_plugin_bitmap(id);
+                ui.image(&bmp).size(36, 36);
+                let label = if let Some(tag) = badge_tag {
+                    format!("{}·{tag}", truncate_chars(name, 4))
+                } else {
+                    truncate_chars(name, 7)
+                };
+                ui.text(label)
+                    .text_sm()
+                    .text_color(label_color)
+                    .text_align(Align::Center)
+                    .truncate();
+            }
+            GridAction::DynamicPlugin { name, .. } => {
+                let bmp = icon_util::get_plugin_bitmap("store");
+                ui.image(&bmp).size(36, 36);
+                ui.text(truncate_chars(name, 7))
+                    .text_sm()
+                    .text_color(label_color)
+                    .text_align(Align::Center)
+                    .truncate();
+            }
+            GridAction::OpenStore => {
+                let bmp = icon_util::get_plugin_bitmap("store");
+                ui.image(&bmp).size(36, 36);
+                ui.text("插件应用市场")
+                    .text_sm()
+                    .text_color(label_color)
+                    .text_align(Align::Center)
+                    .truncate();
+            }
+            GridAction::OpenSettings => {
+                let bmp = icon_util::get_plugin_bitmap("settings");
+                ui.image(&bmp).size(36, 36);
+                ui.text("偏好设置")
+                    .text_sm()
+                    .text_color(label_color)
+                    .text_align(Align::Center)
+                    .truncate();
+            }
+            GridAction::RescanApps => {
+                let bmp = icon_util::get_plugin_bitmap("rescan");
+                ui.image(&bmp).size(36, 36);
+                ui.text("刷新应用")
+                    .text_sm()
+                    .text_color(label_color)
+                    .text_align(Align::Center)
+                    .truncate();
+            }
+        });
 
         if resp.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        (resp.clicked(), resp.hovered())
+        resp.clicked()
     }
 
-    fn render_home(&mut self, ui: &mut Ui<'_>, grid: &NavGrid, waker: Option<Waker>) {
-        // Optional compact utility strip when user clicks the top-right RTools icon
-        if self.menu_open {
-            ui.row()
-                .w_fill()
-                .px(16)
-                .py(6)
-                .gap(8)
-                .items_center()
-                .bg_surface()
-                .children(|ui| {
-                    ui.text(format_args!(
-                        "RTools · 已自动索引 {} 个系统/本地应用",
-                        self.app_index.count()
-                    ))
-                    .text_sm()
-                    .muted();
-                    ui.spacer();
-                    if ui
-                        .button("插件市场")
-                        .icon(IconName::Package)
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        self.menu_open = false;
-                        self.mode = ViewMode::Store;
-                    }
-                    if ui
-                        .button(if self.app_index.is_scanning() {
-                            "扫描中…"
-                        } else {
-                            "刷新应用"
-                        })
-                        .icon(IconName::Refresh)
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        self.app_index.trigger_rescan(waker.clone());
-                        self.show_toast("正在重新扫描系统与已安装应用…");
-                    }
-                    if ui
-                        .button(if self.dark_mode { "浅色" } else { "深色" })
-                        .icon(if self.dark_mode {
-                            IconName::Sun
-                        } else {
-                            IconName::Moon
-                        })
-                        .outline()
-                        .small()
-                        .clicked()
-                    {
-                        self.dark_mode = !self.dark_mode;
-                    }
-                    if ui
-                        .button("隐藏")
-                        .icon(IconName::Close)
-                        .ghost()
-                        .small()
-                        .clicked()
-                    {
-                        self.menu_open = false;
-                        self.want_hide_window = true;
-                    }
-                });
-            ui.separator();
-        }
-
+    fn render_home(&mut self, ui: &mut Ui<'_>, waker: Option<Waker>) {
         let mut clicked_action: Option<GridAction> = None;
-        let dark = self.dark_mode;
         let sel_row = self.sel_row;
         let sel_col = self.sel_col;
         let query_empty = self.query.trim().is_empty();
+        let cols = self.settings.grid_cols.clamp(6, 10);
+        let tile_w = ((WINDOW_WIDTH - 28.0 - (cols.saturating_sub(1) as f32) * 4.0) / cols as f32)
+            .clamp(78.0, 108.0);
+
+        let primary_rows = self.grid_cache.primary_rows.clone();
+        let secondary_rows = self.grid_cache.secondary_rows.clone();
+        let total_primary = self.grid_cache.total_primary;
 
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().px(14).py(6).gap(10).children(|ui| {
-                // Section 1: 搜索结果 / 常用与应用
-                if !grid.app_rows.is_empty() {
+                // Section 1: 最佳匹配 / 常用推荐
+                if !primary_rows.is_empty() {
                     ui.column().w_fill().gap(4).children(|ui| {
                         ui.row().w_fill().px(4).items_center().children(|ui| {
                             ui.text(if query_empty {
-                                "常用与应用"
+                                "常用推荐"
                             } else {
-                                "搜索结果"
+                                "最佳匹配"
                             })
                             .text_sm()
                             .font_semibold()
                             .muted();
                             ui.spacer();
-                            if grid.total_apps > GRID_COLS * 2 {
+                            if total_primary > cols * 2 {
                                 let label = if self.apps_expanded {
                                     "收起".to_string()
                                 } else {
-                                    format!("展开 ({})", grid.total_apps)
+                                    format!("展开全部 ({total_primary})")
                                 };
                                 let btn = ui.button(label).ghost().small().response();
                                 if btn.hovered() {
@@ -870,16 +1155,22 @@ impl RToolsApp {
                                 }
                                 if btn.clicked() {
                                     self.apps_expanded = !self.apps_expanded;
+                                    self.invalidate_grid();
                                 }
                             }
                         });
 
-                        for (r, row_items) in grid.app_rows.iter().enumerate() {
+                        for (r, row_items) in primary_rows.iter().enumerate() {
                             ui.row().w_fill().gap(4).children(|ui| {
                                 for (c, item) in row_items.iter().enumerate() {
                                     let is_sel = r == sel_row && c == sel_col;
-                                    let (clicked, _) = Self::render_grid_tile(ui, item, is_sel, dark);
-                                    if clicked {
+                                    if Self::render_grid_tile(
+                                        ui,
+                                        item,
+                                        is_sel,
+                                        tile_w,
+                                        waker.clone(),
+                                    ) {
                                         clicked_action = Some(item.clone());
                                     }
                                 }
@@ -888,28 +1179,33 @@ impl RToolsApp {
                     });
                 }
 
-                // Section 2: 匹配结果 / 插件工具
-                if !grid.plugin_rows.is_empty() {
+                // Section 2: 插件与工具 / 更多匹配
+                if !secondary_rows.is_empty() {
                     ui.column().w_fill().gap(4).children(|ui| {
                         ui.row().w_fill().px(4).items_center().children(|ui| {
                             ui.text(if query_empty {
-                                "插件工具"
+                                "插件与工具"
                             } else {
-                                "匹配结果"
+                                "更多匹配"
                             })
                             .text_sm()
                             .font_semibold()
                             .muted();
                         });
 
-                        let base_r = grid.app_rows.len();
-                        for (pr, row_items) in grid.plugin_rows.iter().enumerate() {
+                        let base_r = primary_rows.len();
+                        for (pr, row_items) in secondary_rows.iter().enumerate() {
                             let r = base_r + pr;
                             ui.row().w_fill().gap(4).children(|ui| {
                                 for (c, item) in row_items.iter().enumerate() {
                                     let is_sel = r == sel_row && c == sel_col;
-                                    let (clicked, _) = Self::render_grid_tile(ui, item, is_sel, dark);
-                                    if clicked {
+                                    if Self::render_grid_tile(
+                                        ui,
+                                        item,
+                                        is_sel,
+                                        tile_w,
+                                        waker.clone(),
+                                    ) {
                                         clicked_action = Some(item.clone());
                                     }
                                 }
@@ -932,7 +1228,7 @@ impl RToolsApp {
         ui.column().fill().p(14).gap(10).children(|ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.text("远程插件应用市场（零服务器免费托管）").font_semibold();
-                ui.badge("纯 Rust 动态插件 · 空闲 0 MB").primary();
+                ui.badge("uTools 规范 · 纯 Rust 空闲 0 MB").primary();
                 ui.spacer();
                 if ui.button("打开插件目录").outline().small().clicked() {
                     let dir = launcher_core::plugins_dir();
@@ -1178,15 +1474,22 @@ impl RToolsApp {
         }
     }
 
-    /// Renders a detached independent plugin window (matching uTools screenshot 1 right side!).
     fn render_detached_window(&mut self, win_idx: usize, ui: &mut Ui<'_>) {
-        let dark = self.dark_mode;
+        let dark = self.is_dark_effective();
         let waker = Some(ui.waker());
         let mut close_me = false;
         let mut toggle_theme_req = false;
 
         {
             let dw = &mut self.detached_windows[win_idx];
+            if !dw.hwnd_configured
+                && let Some(hwnd) = extract_hwnd(ui)
+            {
+                // Detached plugin windows get Win11 rounded corners & keep taskbar presence
+                win_util::configure_launcher_window(hwnd, false);
+                dw.hwnd_configured = true;
+            }
+
             if let Some((_, until)) = &dw.toast {
                 if Instant::now() >= *until {
                     dw.toast = None;
@@ -1195,9 +1498,9 @@ impl RToolsApp {
                 }
             }
 
-            // Let plugin consume Up/Down/Enter/Tab BEFORE sub-input renders!
+            let meta = dw.plugin.meta();
             {
-                let mut ctx = PluginCtx::new(waker.clone(), dark);
+                let mut ctx = PluginCtx::for_plugin(meta.id, waker.clone(), dark);
                 dw.plugin.pre_input_keys(ui, &mut ctx);
                 if let Some(m) = ctx.actions.toast {
                     dw.toast = Some((m, Instant::now() + Duration::from_secs(3)));
@@ -1207,7 +1510,6 @@ impl RToolsApp {
                 }
             }
 
-            let meta = dw.plugin.meta();
             let plugin_bmp = icon_util::get_plugin_bitmap(meta.id);
             let t = ui.theme();
 
@@ -1216,7 +1518,6 @@ impl RToolsApp {
                 .bg(t.background)
                 .bordered()
                 .children(|ui| {
-                    // Unified uTools detached top bar (draggable everywhere!)
                     ui.row()
                         .w_fill()
                         .h(48)
@@ -1244,7 +1545,8 @@ impl RToolsApp {
                                 }
                                 if dw.sub_query != prev {
                                     let q = dw.sub_query.clone();
-                                    let mut ctx = PluginCtx::new(waker.clone(), dark);
+                                    let mut ctx =
+                                        PluginCtx::for_plugin(meta.id, waker.clone(), dark);
                                     dw.plugin.on_query_change(&q, &mut ctx);
                                     if let Some(m) = ctx.actions.toast {
                                         dw.toast =
@@ -1317,7 +1619,7 @@ impl RToolsApp {
 
                     ui.separator();
 
-                    let mut ctx = PluginCtx::new(waker, dark);
+                    let mut ctx = PluginCtx::for_plugin(meta.id, waker, dark);
                     dw.plugin.ui(ui, &mut ctx);
                     if let Some(m) = ctx.actions.toast {
                         dw.toast = Some((m, Instant::now() + Duration::from_secs(3)));
@@ -1342,7 +1644,11 @@ impl RToolsApp {
         }
 
         if toggle_theme_req {
-            self.dark_mode = !self.dark_mode;
+            self.settings.appearance = match self.settings.appearance {
+                AppearanceMode::Light => AppearanceMode::Dark,
+                _ => AppearanceMode::Light,
+            };
+            let _ = self.settings.save();
         }
         if close_me {
             let mut removed = self.detached_windows.remove(win_idx);
@@ -1357,6 +1663,15 @@ impl App for RToolsApp {
         self.init_desktop_integrations(app);
         self.app_index.poll_auto_refresh(Some(app.waker()));
 
+        if self.want_hotkey_reload || self.registered_hotkey != self.settings.hotkey {
+            self.want_hotkey_reload = false;
+            self.register_global_hotkey(app.waker());
+        }
+
+        if let Some(sync_msg) = self.settings_view.poll(&mut self.settings) {
+            self.show_toast(sync_msg);
+        }
+
         let open_windows = app.windows().to_vec();
         let mut i = 0;
         while i < self.detached_windows.len() {
@@ -1364,7 +1679,9 @@ impl App for RToolsApp {
                 let mut removed = self.detached_windows.remove(i);
                 removed.plugin.on_exit();
             } else {
-                let mut ctx = PluginCtx::new(Some(app.waker()), self.dark_mode);
+                let pid = self.detached_windows[i].plugin.meta().id;
+                let mut ctx =
+                    PluginCtx::for_plugin(pid, Some(app.waker()), self.is_dark_effective());
                 self.detached_windows[i].plugin.poll(&mut ctx);
                 if let Some(m) = ctx.actions.toast {
                     self.detached_windows[i].toast =
@@ -1404,6 +1721,11 @@ impl App for RToolsApp {
         for act in tray_actions {
             match act.as_str() {
                 "toggle" => toggle_window = true,
+                "settings" => {
+                    self.leave_current_plugin();
+                    self.mode = ViewMode::Settings;
+                    show_and_focus = true;
+                }
                 "store" => {
                     self.leave_current_plugin();
                     self.mode = ViewMode::Store;
@@ -1414,7 +1736,11 @@ impl App for RToolsApp {
                     self.show_toast("正在重新扫描系统与已安装应用…");
                 }
                 "theme" => {
-                    self.dark_mode = !self.dark_mode;
+                    self.settings.appearance = match self.settings.appearance {
+                        AppearanceMode::Light => AppearanceMode::Dark,
+                        _ => AppearanceMode::Light,
+                    };
+                    let _ = self.settings.save();
                 }
                 "quit" => {
                     self.leave_current_plugin();
@@ -1430,19 +1756,15 @@ impl App for RToolsApp {
 
         if self.want_hide_window {
             self.want_hide_window = false;
-            app.hide_window(Window::MAIN);
+            self.perform_hide_main(app);
         } else if show_and_focus {
-            app.show_window(Window::MAIN);
-            app.focus_window(Window::MAIN);
-            self.want_focus_input = true;
+            self.prepare_show_main(app);
         } else if toggle_window {
             if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
                 self.leave_current_plugin();
-                app.hide_window(Window::MAIN);
+                self.perform_hide_main(app);
             } else {
-                app.show_window(Window::MAIN);
-                app.focus_window(Window::MAIN);
-                self.want_focus_input = true;
+                self.prepare_show_main(app);
             }
         }
 
@@ -1473,24 +1795,83 @@ impl App for RToolsApp {
         if let ViewMode::BuiltinPlugin(idx) = self.mode
             && idx < self.plugins.len()
         {
-            let mut ctx = PluginCtx::new(Some(app.waker()), self.dark_mode);
+            let pid = self.plugins[idx].meta().id;
+            let mut ctx = PluginCtx::for_plugin(pid, Some(app.waker()), self.is_dark_effective());
             self.plugins[idx].poll(&mut ctx);
             self.apply_host_actions(ctx);
         }
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        ui.set_appearance(if self.dark_mode {
-            Appearance::Dark
-        } else {
-            Appearance::Light
-        });
+        // Apply runtime theme & accent only when changed (zero redundant overhead!)
+        if self.applied_accent != self.settings.accent {
+            self.applied_accent = self.settings.accent;
+            ui.set_themes(
+                rtools_light_theme(self.settings.accent),
+                rtools_dark_theme(self.settings.accent),
+            );
+        }
+        if self.applied_appearance != self.settings.appearance {
+            self.applied_appearance = self.settings.appearance;
+            ui.set_appearance(to_cpui_appearance(self.settings.appearance));
+        }
 
         let cur_win = ui.window();
         if let Some(pos) = self.detached_windows.iter().position(|d| d.window == cur_win) {
             self.render_detached_window(pos, ui);
             return;
         }
+
+        // Configure native Win32 HWND once (Win11 rounded corners + disabled sluggish DWM transitions + WS_EX_TOOLWINDOW)
+        if self.main_hwnd.is_none()
+            && let Some(hwnd) = extract_hwnd(ui)
+        {
+            self.main_hwnd = Some(hwnd);
+            win_util::configure_launcher_window(hwnd, true);
+        }
+
+        // Smooth 85ms hardware alpha fade-in if user chose SmoothFade mode
+        if let Some(start) = self.fade_in_start {
+            let elapsed_ms = start.elapsed().as_secs_f32() * 1000.0;
+            let progress = (elapsed_ms / 85.0).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - progress).powi(2);
+            let alpha = (96.0 + 159.0 * eased).round() as u8;
+            if let Some(hwnd) = self.main_hwnd {
+                win_util::set_window_alpha(hwnd, alpha, progress >= 1.0);
+            }
+            if progress >= 1.0 {
+                self.fade_in_start = None;
+            } else {
+                ui.request_repaint_after(Duration::from_millis(12));
+            }
+        }
+
+        // Remember window position if user moved it
+        if self.settings.window_place == WindowPlaceMode::RememberLast
+            && let Some((px, py)) = ui.window_position()
+        {
+            let pos = (px.round() as i32, py.round() as i32);
+            if self.settings.last_window_pos != Some(pos) {
+                self.settings.last_window_pos = Some(pos);
+            }
+        }
+
+        // Auto-hide on blur (like uTools!) with a 240ms grace period right after showing
+        let focused_now = ui.window_focused();
+        if self.settings.auto_hide_on_blur
+            && !self.main_pinned
+            && self.was_window_focused
+            && !focused_now
+            && matches!(self.mode, ViewMode::Home)
+            && self
+                .shown_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(240))
+        {
+            self.was_window_focused = false;
+            self.want_hide_window = true;
+            return;
+        }
+        self.was_window_focused = focused_now;
 
         if let Some((_, until)) = &self.toast {
             if Instant::now() >= *until {
@@ -1502,7 +1883,14 @@ impl App for RToolsApp {
 
         let waker = Some(ui.waker());
 
-        // Ctrl+D inside a built-in plugin -> Detach into independent window & hide original window
+        // Ctrl+, -> Quick open uTools-style Settings page
+        if ui.shortcut_pressed(Shortcut::command(',')) {
+            self.leave_current_plugin();
+            self.mode = ViewMode::Settings;
+            return;
+        }
+
+        // Ctrl+D inside a built-in plugin -> Detach into independent window & hide main window
         if let ViewMode::BuiltinPlugin(idx) = self.mode
             && ui.shortcut_pressed(Shortcut::command('d'))
         {
@@ -1514,13 +1902,12 @@ impl App for RToolsApp {
         if ui.take_key(Key::Escape) {
             match self.mode {
                 ViewMode::Home => {
-                    if self.menu_open {
-                        self.menu_open = false;
-                    } else if !self.query.is_empty() {
+                    if !self.query.is_empty() {
                         self.query.clear();
                         self.sel_row = 0;
                         self.sel_col = 0;
                         self.apps_expanded = false;
+                        self.invalidate_grid();
                     } else {
                         self.want_hide_window = true;
                     }
@@ -1532,50 +1919,50 @@ impl App for RToolsApp {
             }
         }
 
-        // -------------------------------------------------------------------
-        // CRITICAL uTools/ZTools UX: Consume Arrow Keys & Enter BEFORE text_input
-        // so Up/Down/Left/Right ALWAYS navigate results below instead of moving text cursor!
-        // -------------------------------------------------------------------
-        let home_grid = if matches!(self.mode, ViewMode::Home) {
-            let grid = self.build_nav_grid();
-            grid.clamp(&mut self.sel_row, &mut self.sel_col);
-            if grid.total_rows() > 0 {
+        // Build/fetch cached NavGrid and consume arrow keys & Enter BEFORE text_input
+        if matches!(self.mode, ViewMode::Home) {
+            self.ensure_nav_grid();
+            self.grid_cache.clamp(&mut self.sel_row, &mut self.sel_col);
+            if self.grid_cache.total_rows() > 0 {
                 if ui.take_key(Key::Right) {
-                    grid.move_right(&mut self.sel_row, &mut self.sel_col);
+                    self.grid_cache
+                        .move_right(&mut self.sel_row, &mut self.sel_col);
                 }
                 if ui.take_key(Key::Left) {
-                    grid.move_left(&mut self.sel_row, &mut self.sel_col);
+                    self.grid_cache
+                        .move_left(&mut self.sel_row, &mut self.sel_col);
                 }
                 if ui.take_key(Key::Down) {
-                    grid.move_down(&mut self.sel_row, &mut self.sel_col);
+                    self.grid_cache
+                        .move_down(&mut self.sel_row, &mut self.sel_col);
                 }
                 if ui.take_key(Key::Up) {
-                    grid.move_up(&mut self.sel_row, &mut self.sel_col);
+                    self.grid_cache
+                        .move_up(&mut self.sel_row, &mut self.sel_col);
                 }
                 if ui.take_key(Key::Enter)
-                    && let Some(chosen) = grid.get(self.sel_row, self.sel_col).cloned()
+                    && let Some(chosen) = self.grid_cache.get(self.sel_row, self.sel_col).cloned()
                 {
                     self.execute_grid_action(chosen, waker.clone());
                     return;
                 }
             }
-            Some(grid)
-        } else {
-            None
-        };
+        }
 
-        // Also allow active plugin (like Pulse Search) to consume Up/Down/Enter/Tab before sub-input!
+        // Let active plugin consume Up/Down/Enter/Tab before sub-input
         if let ViewMode::BuiltinPlugin(idx) = self.mode
             && idx < self.plugins.len()
         {
-            let mut ctx = PluginCtx::new(waker.clone(), self.dark_mode);
+            let pid = self.plugins[idx].meta().id;
+            let mut ctx = PluginCtx::for_plugin(pid, waker.clone(), self.is_dark_effective());
             self.plugins[idx].pre_input_keys(ui, &mut ctx);
             self.apply_host_actions(ctx);
         } else if let ViewMode::DynamicPlugin(idx) = self.mode
             && !self.dynamic_items.is_empty()
         {
             if ui.take_key(Key::Down) {
-                self.dynamic_selected = (self.dynamic_selected + 1).min(self.dynamic_items.len() - 1);
+                self.dynamic_selected =
+                    (self.dynamic_selected + 1).min(self.dynamic_items.len() - 1);
             }
             if ui.take_key(Key::Up) {
                 self.dynamic_selected = self.dynamic_selected.saturating_sub(1);
@@ -1604,8 +1991,9 @@ impl App for RToolsApp {
             }
         }
 
-        // Dynamic uTools/ZTools window height adjustment
-        self.sync_main_window_height(ui, home_grid.as_ref());
+        // Adjust height & monitor placement cleanly without visual bounce
+        self.sync_main_window_height(ui);
+        self.apply_window_placement(ui);
 
         let t = ui.theme();
         let mut detach_req: Option<usize> = None;
@@ -1631,43 +2019,47 @@ impl App for RToolsApp {
                     .children(|ui| match self.mode {
                         ViewMode::Home => {
                             let prev_q = self.query.clone();
-                            // Dynamic width input like ZTools/uTools so empty right area is natively draggable!
-                            let input_w = estimate_input_width(&self.query, 130.0, 660.0);
+                            let placeholder = if self.settings.search_placeholder.trim().is_empty() {
+                                "Hi, RTools"
+                            } else {
+                                self.settings.search_placeholder.trim()
+                            };
+                            let input_w = estimate_input_width(&self.query, 150.0, 680.0);
                             let resp = ui
                                 .text_input(&mut self.query)
-                                .placeholder("Hi, RTools")
+                                .placeholder(placeholder)
                                 .large()
                                 .unframed()
                                 .w(input_w)
                                 .response();
-                            // Also support dragging directly while cursor is inside the input box!
                             handle_input_drag(ui, &resp, &mut self.input_press_origin);
 
-                            if self.want_focus_input {
+                            // CRITICAL uTools UX (Issue #2):
+                            // On the Home screen, the caret MUST ALWAYS remain inside the search box
+                            // even if the user clicks empty space, headers, scrollbars, or expand buttons!
+                            if ui.window_focused() && (self.want_focus_input || !resp.focused()) {
                                 ui.focus(&resp);
                                 self.want_focus_input = false;
                             }
+
                             if self.query != prev_q {
                                 self.sel_row = 0;
                                 self.sel_col = 0;
                                 self.apps_expanded = false;
+                                self.invalidate_grid();
                             }
 
-                            // Remaining empty width of search bar: drag moves whole window, click refocuses input!
-                            let (_, blank_resp) = ui
-                                .row()
+                            // Remaining empty width of search bar is natively draggable
+                            ui.row()
                                 .w_fill()
                                 .h_fill()
                                 .drag_window()
-                                .children_with_response(|_| {});
-                            if blank_resp.clicked() {
-                                self.want_focus_input = true;
-                            }
+                                .children(|_| {});
 
-                            // Clean transparent RTools brand icon button with pointer cursor on hover!
+                            // Right-side RTools avatar button -> opens full uTools-style Settings page!
                             let (_, logo_resp) = ui
                                 .row()
-                                .size(34, 34)
+                                .size(36, 36)
                                 .rounded_full()
                                 .items_center()
                                 .justify_center()
@@ -1679,7 +2071,7 @@ impl App for RToolsApp {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
                             if logo_resp.clicked() {
-                                self.menu_open = !self.menu_open;
+                                self.mode = ViewMode::Settings;
                             }
                         }
                         ViewMode::BuiltinPlugin(idx) => {
@@ -1707,7 +2099,7 @@ impl App for RToolsApp {
 
                             if meta.uses_sub_input {
                                 let prev = self.sub_query.clone();
-                                let input_w = estimate_input_width(&self.sub_query, 200.0, 400.0);
+                                let input_w = estimate_input_width(&self.sub_query, 200.0, 420.0);
                                 let resp = ui
                                     .text_input(&mut self.sub_query)
                                     .placeholder(meta.sub_input_placeholder)
@@ -1721,7 +2113,11 @@ impl App for RToolsApp {
                                 }
                                 if self.sub_query != prev {
                                     let q = self.sub_query.clone();
-                                    let mut ctx = PluginCtx::new(waker.clone(), self.dark_mode);
+                                    let mut ctx = PluginCtx::for_plugin(
+                                        meta.id,
+                                        waker.clone(),
+                                        self.is_dark_effective(),
+                                    );
                                     self.plugins[idx].on_query_change(&q, &mut ctx);
                                     self.apply_host_actions(ctx);
                                 }
@@ -1743,7 +2139,6 @@ impl App for RToolsApp {
                                 ui.spacer();
                             }
 
-                            // Detach plugin into independent floating window & hide main window (Ctrl+D)
                             let det_resp = ui
                                 .button("")
                                 .icon(IconName::ExternalLink)
@@ -1776,21 +2171,6 @@ impl App for RToolsApp {
                             if pin_resp.clicked() {
                                 self.main_pinned = !self.main_pinned;
                                 ui.set_always_on_top(self.main_pinned);
-                            }
-
-                            let min_resp = ui
-                                .button("")
-                                .icon(IconName::Minus)
-                                .icon_only()
-                                .ghost()
-                                .small()
-                                .tooltip("最小化")
-                                .response();
-                            if min_resp.hovered() {
-                                ui.set_cursor(CursorIcon::Pointer);
-                            }
-                            if min_resp.clicked() {
-                                ui.minimize_window();
                             }
 
                             let close_resp = ui
@@ -1892,6 +2272,42 @@ impl App for RToolsApp {
                                 self.want_focus_input = true;
                             }
                         }
+                        ViewMode::Settings => {
+                            let back_resp = ui
+                                .button("")
+                                .icon(IconName::ArrowLeft)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("返回搜索首页 (Esc)")
+                                .response();
+                            if back_resp.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if back_resp.clicked() {
+                                self.mode = ViewMode::Home;
+                                self.want_focus_input = true;
+                                return;
+                            }
+                            ui.image(&self.logo_bitmap).size(24, 24);
+                            ui.text("RTools 个人中心与偏好设置").font_semibold();
+                            ui.spacer();
+                            let close_resp = ui
+                                .button("")
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("返回首页 (Esc)")
+                                .response();
+                            if close_resp.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if close_resp.clicked() {
+                                self.mode = ViewMode::Home;
+                                self.want_focus_input = true;
+                            }
+                        }
                     });
 
                 if !matches!(self.mode, ViewMode::Home) {
@@ -1901,13 +2317,13 @@ impl App for RToolsApp {
                 // Body
                 match self.mode {
                     ViewMode::Home => {
-                        if let Some(ref grid) = home_grid {
-                            self.render_home(ui, grid, waker);
-                        }
+                        self.render_home(ui, waker);
                     }
                     ViewMode::BuiltinPlugin(idx) => {
                         if idx < self.plugins.len() {
-                            let mut ctx = PluginCtx::new(waker, self.dark_mode);
+                            let pid = self.plugins[idx].meta().id;
+                            let mut ctx =
+                                PluginCtx::for_plugin(pid, waker, self.is_dark_effective());
                             self.plugins[idx].ui(ui, &mut ctx);
                             self.apply_host_actions(ctx);
                         }
@@ -1917,6 +2333,48 @@ impl App for RToolsApp {
                     }
                     ViewMode::Store => {
                         self.render_store(ui);
+                    }
+                    ViewMode::Settings => {
+                        let act = self.settings_view.render(
+                            ui,
+                            &mut self.settings,
+                            &self.logo_bitmap,
+                            self.app_index.count(),
+                            self.app_index.is_scanning(),
+                            &self.plugins,
+                            &self.dynamic_plugins,
+                            waker.clone(),
+                        );
+                        if act.hotkey_changed {
+                            self.want_hotkey_reload = true;
+                        }
+                        if act.theme_changed {
+                            // Applied automatically on next pass; trigger immediate repaint
+                            ui.request_repaint();
+                        }
+                        if act.dirs_changed {
+                            self.app_index
+                                .set_custom_dirs(self.settings.custom_scan_dirs.clone(), waker.clone());
+                        }
+                        if act.rescan_apps {
+                            self.app_index.trigger_rescan(waker.clone());
+                            self.show_toast("正在重新扫描系统与已安装应用…");
+                        }
+                        if act.plugins_toggled {
+                            self.invalidate_grid();
+                        }
+                        if act.open_store {
+                            self.mode = ViewMode::Store;
+                        }
+                        if let Some(i) = act.open_builtin {
+                            self.enter_builtin(i, "", waker);
+                        }
+                        if let Some(i) = act.open_dynamic {
+                            self.enter_dynamic(i, "");
+                        }
+                        if let Some(m) = act.toast {
+                            self.show_toast(m);
+                        }
                     }
                 }
 
@@ -1940,7 +2398,13 @@ impl App for RToolsApp {
     }
 }
 
-/// Allows dragging the entire window even when the mouse starts inside a focused `text_input`.
+fn extract_hwnd(ui: &Ui<'_>) -> Option<isize> {
+    match ui.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
 fn handle_input_drag(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
@@ -1965,12 +2429,11 @@ fn handle_input_drag(
     }
 }
 
-/// Estimates pixel width for dynamic search input sizing (like ZTools `measureRef`).
 fn estimate_input_width(text: &str, min_w: f32, max_w: f32) -> f32 {
     if text.is_empty() {
         return min_w;
     }
-    let mut px = 42.0f32;
+    let mut px = 44.0f32;
     for ch in text.chars() {
         if ch.is_ascii() {
             px += 11.5;
@@ -1979,16 +2442,6 @@ fn estimate_input_width(text: &str, min_w: f32, max_w: f32) -> f32 {
         }
     }
     px.clamp(min_w, max_w)
-}
-
-/// Resolves the REAL native Windows icon for any Start Menu, UWP/Store, or System app.
-fn resolve_app_bitmap(entry: &AppEntry) -> Option<Bitmap> {
-    match &entry.target {
-        LaunchTarget::ShellPath(p) => icon_util::get_path_icon(p),
-        LaunchTarget::UwpAppId(app_id) => icon_util::get_uwp_app_icon(app_id),
-        LaunchTarget::Command { exe, .. } => icon_util::get_system_app_icon(exe),
-        LaunchTarget::Uri(uri) => icon_util::get_system_app_icon(uri),
-    }
 }
 
 fn create_all_builtin_plugins() -> Vec<Box<dyn BuiltinPlugin>> {
@@ -2029,6 +2482,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 fn build_dynamic_tokens(plugins: &[InstalledDynamicPlugin]) -> Vec<SearchTokens> {
     plugins
         .iter()
-        .map(|p| SearchTokens::new(&p.manifest.name, &p.manifest.keywords))
+        .map(|p| SearchTokens::new(&p.manifest.name, &p.manifest.all_keywords()))
         .collect()
 }

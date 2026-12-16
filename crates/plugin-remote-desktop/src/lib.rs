@@ -1,5 +1,6 @@
 use cpui::{Color, CursorIcon, Ui};
-use launcher_core::plugin::{BuiltinPlugin, PluginCtx, PluginMeta};
+use launcher_core::db::PluginDb;
+use launcher_core::plugin::{BuiltinPlugin, ContentMatcher, PluginCtx, PluginMeta};
 use launcher_core::win_util::CREATE_NO_WINDOW;
 use serde::{Deserialize, Serialize};
 use std::os::windows::process::CommandExt;
@@ -40,7 +41,8 @@ pub struct RemoteDesktopPlugin {
 
 impl RemoteDesktopPlugin {
     pub fn new() -> Self {
-        let store: RemoteStore = launcher_core::load_json("remote_desktop.json");
+        let db = PluginDb::new("remote-desktop");
+        let store: RemoteStore = db.load_or_migrate("hosts", "remote_desktop.json");
         Self {
             store,
             search: String::new(),
@@ -51,7 +53,8 @@ impl RemoteDesktopPlugin {
     }
 
     fn save(&self) -> Result<(), String> {
-        launcher_core::save_json("remote_desktop.json", &self.store)
+        let db = PluginDb::new("remote-desktop");
+        db.set_item("hosts", &self.store)
     }
 
     fn open_add(&mut self) {
@@ -159,6 +162,8 @@ impl BuiltinPlugin for RemoteDesktopPlugin {
             name: "远程桌面管理 (RemoteLI)",
             description: "管理并一键免密连接 Windows RDP 远程桌面服务器",
             badge: "远程桌面",
+            version: "0.2.0",
+            author: "RTools",
             keywords: &[
                 "remote",
                 "remoteli",
@@ -169,6 +174,7 @@ impl BuiltinPlugin for RemoteDesktopPlugin {
                 "服务器",
                 "yc",
             ],
+            matchers: &[ContentMatcher::IpOrHostPort],
             uses_sub_input: false,
             sub_input_placeholder: "",
         }

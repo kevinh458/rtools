@@ -19,6 +19,7 @@ plugin-hosts.workspace = true
 plugin-kill-process.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+chrono.workspace = true
 
 [build-dependencies]
 winresource = "0.1"
