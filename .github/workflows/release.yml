@@ -1,0 +1,150 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version override without leading v (leave empty to read Cargo.toml)"
+        required: false
+        default: ""
+      publish_release:
+        description: "Create/update a GitHub Release (tags always publish)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Installer & Portable (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version & tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            $ver = $tag -replace '^v', ''
+            $publish = "true"
+          } else {
+            $ver = "${{ inputs.version }}".Trim() -replace '^v', ''
+            if ([string]::IsNullOrWhiteSpace($ver)) {
+              $cargoToml = Get-Content -Raw Cargo.toml
+              if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+                $ver = $Matches[1]
+              } else {
+                $ver = "0.1.0"
+              }
+            }
+            $tag = "v$ver"
+            $publish = if ("${{ inputs.publish_release }}" -eq "true") { "true" } else { "false" }
+          }
+          Write-Host "Resolved version=$ver tag=$tag publish=$publish"
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "publish=$publish" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Run unit tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release -p rtools
+
+      - name: Package Inno Setup installer & portable zip
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $dist = Join-Path $PWD "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+
+          $exe = Join-Path $PWD "target\release\RTools.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Release binary not found at $exe"
+          }
+
+          # Copy generated RTools.ico from Cargo build output if present
+          $icoFound = Get-ChildItem -Path "target\release\build" -Filter "RTools.ico" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          $icoArg = @()
+          if ($icoFound) {
+            $icoCopy = Join-Path $dist "RTools.ico"
+            Copy-Item $icoFound.FullName $icoCopy -Force
+            $icoArg = @("/DIconFile=$icoCopy")
+          }
+
+          # 1. Build Inno Setup installer (.exe)
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue)?.Source
+          if (-not $iscc) {
+            $candidates = @(
+              "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+              "C:\Program Files\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "Inno Setup compiler (ISCC.exe) not found on runner"
+          }
+
+          $setupBase = "RTools-v$ver-windows-x64-setup"
+          & $iscc "/DAppVersion=$ver" "/DExePath=$exe" "/DOutputDir=$dist" "/DOutputBaseFilename=$setupBase" @icoArg "packaging\rtools.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC failed with exit code $LASTEXITCODE"
+          }
+
+          # 2. Build portable zip
+          $portableDir = Join-Path $dist "portable_stage"
+          New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+          Copy-Item $exe (Join-Path $portableDir "RTools.exe") -Force
+          Copy-Item "README.md" (Join-Path $portableDir "README.md") -Force
+          $portableZip = Join-Path $dist "RTools-v$ver-windows-x64-portable.zip"
+          if (Test-Path $portableZip) { Remove-Item $portableZip -Force }
+          Compress-Archive -Path "$portableDir\*" -DestinationPath $portableZip -CompressionLevel Optimal
+          Remove-Item $portableDir -Recurse -Force
+          if (Test-Path (Join-Path $dist "RTools.ico")) {
+            Remove-Item (Join-Path $dist "RTools.ico") -Force
+          }
+
+          # 3. Generate SHA256SUMS.txt
+          $files = Get-ChildItem -Path $dist -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 -Path $f.FullName).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $lines | Set-Content -Path (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii
+
+          Write-Host "=== Packaged artifacts ==="
+          Get-ChildItem -Path $dist | Format-Table Name, Length
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: rtools-windows-x64-v${{ steps.meta.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: RTools ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/*-setup.exe
+            dist/*-portable.zip
+            dist/SHA256SUMS.txt

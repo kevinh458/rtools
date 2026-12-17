@@ -5,6 +5,7 @@ use launcher_core::plugin::{BuiltinPlugin, InstalledDynamicPlugin};
 use launcher_core::settings::{
     AccentPreset, AppSettings, AppearanceMode, HotkeyPreset, ShowAnimationMode, WindowPlaceMode,
 };
+use launcher_core::store::{self, AppReleaseInfo};
 use launcher_core::win_util;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -34,6 +35,11 @@ pub enum SyncBgEvent {
     Finished(Result<String, String>),
 }
 
+pub enum UpdateBgEvent {
+    Checked(Result<Option<AppReleaseInfo>, String>),
+    Downloaded(Result<PathBuf, String>),
+}
+
 #[derive(Default)]
 pub struct SettingsActions {
     pub hotkey_changed: bool,
@@ -57,11 +63,18 @@ pub struct SettingsViewState {
     pub sync_status: String,
     pub sync_tx: Sender<SyncBgEvent>,
     pub sync_rx: Receiver<SyncBgEvent>,
+    pub update_checking: bool,
+    pub update_downloading: bool,
+    pub update_status: String,
+    pub latest_release: Option<AppReleaseInfo>,
+    pub update_tx: Sender<UpdateBgEvent>,
+    pub update_rx: Receiver<UpdateBgEvent>,
 }
 
 impl SettingsViewState {
     pub fn new() -> Self {
         let (sync_tx, sync_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         let default_backup = launcher_core::data_dir()
             .join("rtools_backup.json")
             .to_string_lossy()
@@ -76,7 +89,58 @@ impl SettingsViewState {
             sync_status: "所有插件数据已按 uTools 规范存入本地统一文档库（支持增量云同步）".to_string(),
             sync_tx,
             sync_rx,
+            update_checking: false,
+            update_downloading: false,
+            update_status: format!("当前版本 v{}，点击「检查更新」获取最新 Release", env!("CARGO_PKG_VERSION")),
+            latest_release: None,
+            update_tx,
+            update_rx,
         }
+    }
+
+    pub fn has_app_update(&self) -> bool {
+        self.latest_release
+            .as_ref()
+            .is_some_and(|r| r.has_update)
+    }
+
+    pub fn trigger_update_check(&mut self, waker: Option<Waker>) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        self.update_status = "正在检查 GitHub Releases 最新版本…".to_string();
+        let tx = self.update_tx.clone();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        std::thread::spawn(move || {
+            let res = store::check_latest_app_release(&current);
+            let _ = tx.send(UpdateBgEvent::Checked(res));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
+    pub fn trigger_download_installer(
+        &mut self,
+        url: String,
+        filename: String,
+        mirror_prefix: String,
+        waker: Option<Waker>,
+    ) {
+        if self.update_downloading {
+            return;
+        }
+        self.update_downloading = true;
+        self.update_status = format!("正在下载安装包 {filename} …");
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let res = store::download_app_installer(&url, &filename, &mirror_prefix);
+            let _ = tx.send(UpdateBgEvent::Downloaded(res));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
     }
 
     pub fn poll(&mut self, settings: &mut AppSettings) -> Option<String> {
@@ -97,9 +161,62 @@ impl SettingsViewState {
                 }
             }
         }
+        while let Ok(evt) = self.update_rx.try_recv() {
+            match evt {
+                UpdateBgEvent::Checked(Ok(Some(info))) => {
+                    self.update_checking = false;
+                    if info.has_update {
+                        self.update_status = format!(
+                            "发现新版本 v{}（当前 v{}）",
+                            info.version,
+                            env!("CARGO_PKG_VERSION")
+                        );
+                    } else {
+                        self.update_status = format!(
+                            "✓ 当前已是最新版本 (v{})",
+                            env!("CARGO_PKG_VERSION")
+                        );
+                    }
+                    self.latest_release = Some(info);
+                }
+                UpdateBgEvent::Checked(Ok(None)) => {
+                    self.update_checking = false;
+                    self.update_status = format!(
+                        "当前版本 v{}（GitHub 尚未发布正式 Release）",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                }
+                UpdateBgEvent::Checked(Err(e)) => {
+                    self.update_checking = false;
+                    self.update_status = format!("✗ {e}");
+                }
+                UpdateBgEvent::Downloaded(Ok(path)) => {
+                    self.update_downloading = false;
+                    let p_str = path.to_string_lossy().into_owned();
+                    match win_util::shell_open(&p_str) {
+                        Ok(()) => {
+                            let m = format!("✓ 安装包已启动：{p_str}");
+                            self.update_status = m.clone();
+                            msg = Some(m);
+                        }
+                        Err(e) => {
+                            let m = format!("已下载到 {p_str}，但启动失败：{e}");
+                            self.update_status = m.clone();
+                            msg = Some(m);
+                        }
+                    }
+                }
+                UpdateBgEvent::Downloaded(Err(e)) => {
+                    self.update_downloading = false;
+                    self.update_status = format!("✗ {e}");
+                    msg = Some(e);
+                }
+            }
+        }
         msg
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render(
         &mut self,
         ui: &mut Ui<'_>,
@@ -109,6 +226,7 @@ impl SettingsViewState {
         is_scanning: bool,
         plugins: &[Box<dyn BuiltinPlugin>],
         dynamic_plugins: &[InstalledDynamicPlugin],
+        mirror_prefix: &str,
         waker: Option<Waker>,
     ) -> SettingsActions {
         let mut act = SettingsActions::default();
@@ -180,6 +298,10 @@ impl SettingsViewState {
                                 .text_sm()
                                 .font_medium()
                                 .text_color(text_col);
+                            if tab == SettingsTab::About && self.has_app_update() {
+                                ui.spacer();
+                                ui.badge("新").primary();
+                            }
                         });
                         if resp.hovered() {
                             ui.set_cursor(CursorIcon::Pointer);
@@ -226,7 +348,7 @@ impl SettingsViewState {
                         self.render_data_sync(ui, settings, waker, &mut act);
                     }
                     SettingsTab::About => {
-                        self.render_about(ui, &mut act);
+                        self.render_about(ui, mirror_prefix, waker, &mut act);
                     }
                 });
             });
@@ -970,7 +1092,13 @@ impl SettingsViewState {
             });
     }
 
-    fn render_about(&mut self, ui: &mut Ui<'_>, act: &mut SettingsActions) {
+    fn render_about(
+        &mut self,
+        ui: &mut Ui<'_>,
+        mirror_prefix: &str,
+        waker: Option<Waker>,
+        act: &mut SettingsActions,
+    ) {
         let t = ui.theme();
         ui.text("关于 RTools").font_semibold();
 
@@ -983,7 +1111,7 @@ impl SettingsViewState {
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.text("RTools 效率启动器").font_semibold();
-                    ui.badge("v0.2.0").primary();
+                    ui.badge(concat!("v", env!("CARGO_PKG_VERSION"))).primary();
                     ui.badge("纯 Rust + CPUI · 0 显存");
                     ui.spacer();
                     if ui.button("访问 GitHub 仓库").outline().small().clicked() {
@@ -995,6 +1123,89 @@ impl SettingsViewState {
                     .text_sm()
                     .muted();
             });
+
+        // Software update card (GitHub Releases)
+        let mut do_check = false;
+        let mut do_download: Option<(String, String)> = None;
+        let mut open_url: Option<String> = None;
+
+        ui.column()
+            .w_fill()
+            .p(14)
+            .gap(10)
+            .rounded_lg()
+            .bg(t.surface)
+            .children(|ui| {
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text("软件更新").font_semibold();
+                    if let Some(ref rel) = self.latest_release {
+                        if rel.has_update {
+                            ui.badge(format_args!("发现新版 v{}", rel.version)).primary();
+                        } else {
+                            ui.badge("已是最新");
+                        }
+                    }
+                    ui.spacer();
+                    let btn_label = if self.update_checking {
+                        "检查中…"
+                    } else {
+                        "检查更新"
+                    };
+                    if ui.button(btn_label).outline().small().clicked() && !self.update_checking {
+                        do_check = true;
+                    }
+                });
+
+                ui.text(&self.update_status).text_sm().muted();
+
+                if let Some(ref rel) = self.latest_release
+                    && rel.has_update
+                {
+                    if !rel.notes.is_empty() {
+                        let preview: String = rel.notes.lines().take(6).collect::<Vec<_>>().join("\n");
+                        ui.column()
+                            .w_fill()
+                            .p(10)
+                            .rounded_md()
+                            .bg(t.background)
+                            .children(|ui| {
+                                ui.text(format_args!("更新内容 ({})", rel.name))
+                                    .text_sm()
+                                    .font_medium();
+                                ui.text(preview).text_sm().muted();
+                            });
+                    }
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        if let Some(ref setup_url) = rel.setup_url {
+                            let dl_label = if self.update_downloading {
+                                "正在下载安装包…".to_string()
+                            } else {
+                                format!("下载并安装 v{}", rel.version)
+                            };
+                            if ui.button(dl_label).primary().small().clicked()
+                                && !self.update_downloading
+                            {
+                                let fname = format!("RTools-v{}-windows-x64-setup.exe", rel.version);
+                                do_download = Some((setup_url.clone(), fname));
+                            }
+                        }
+                        if ui.button("打开 Release 页面").outline().small().clicked() {
+                            open_url = Some(rel.html_url.clone());
+                        }
+                    });
+                }
+            });
+
+        if do_check {
+            self.trigger_update_check(waker.clone());
+        }
+        if let Some((url, fname)) = do_download {
+            self.trigger_download_installer(url, fname, mirror_prefix.to_string(), waker);
+        }
+        if let Some(url) = open_url {
+            let _ = win_util::shell_open(&url);
+            act.toast = Some("已在浏览器打开 Release 下载页面".to_string());
+        }
 
         ui.column()
             .w_fill()

@@ -1,13 +1,21 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
 use std::io::Read;
 use std::path::PathBuf;
 
-use crate::plugin::{DynamicPluginManifest, InstalledDynamicPlugin};
+use crate::plugin::{DynamicFeatureSpec, DynamicPluginManifest, InstalledDynamicPlugin};
 
-/// Default free registry URL (GitHub Raw / jsDelivr CDN / Gitee / Cloudflare Pages).
+/// Default free registry URL (official RTools community plugins repository).
 pub const DEFAULT_REGISTRY_URL: &str =
-    "https://cdn.jsdelivr.net/gh/YOUR_GITHUB_USER/cpui-tools-plugins@main/registry.json";
+    "https://raw.githubusercontent.com/kevinh458/rtools-plugins/main/registry.json";
+
+/// GitHub repository for RTools main application releases (`owner/repo`).
+pub const APP_GITHUB_REPO: &str = "kevinh458/rtools";
+
+/// Fallback public GitHub acceleration prefixes used only when direct GitHub access fails
+/// and the user has not configured a custom mirror prefix.
+const FALLBACK_GITHUB_MIRRORS: &[&str] = &["https://ghfast.top", "https://gh-proxy.com"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreSettings {
@@ -32,6 +40,8 @@ pub struct RemotePluginEntry {
     pub description: String,
     pub author: String,
     pub keywords: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<DynamicFeatureSpec>,
     /// Direct download URL to the compiled Windows `.exe` binary (e.g. GitHub Releases asset).
     pub download_url: String,
     /// Optional hex SHA-256 checksum for integrity verification.
@@ -39,6 +49,8 @@ pub struct RemotePluginEntry {
     pub sha256: String,
     #[serde(default)]
     pub size_kb: u64,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -49,8 +61,114 @@ pub struct RemoteRegistry {
     pub plugins: Vec<RemotePluginEntry>,
 }
 
+/// Information about the latest RTools application release from GitHub Releases.
+#[derive(Debug, Clone)]
+pub struct AppReleaseInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub name: String,
+    pub notes: String,
+    pub html_url: String,
+    pub setup_url: Option<String>,
+    pub portable_url: Option<String>,
+    pub published_at: String,
+    pub has_update: bool,
+}
+
+/// Parses a SemVer-like version string (e.g. `"v1.2.3"`, `"0.2.0-beta.1"`) into
+/// `(major, minor, patch, is_stable, prerelease)`.
+fn parse_semver(raw: &str) -> (u64, u64, u64, bool, String) {
+    let s = raw.trim().trim_start_matches(['v', 'V']);
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, p.to_string()),
+        None => (s, String::new()),
+    };
+    let mut parts = core.split('.').map(|p| p.parse::<u64>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    let is_stable = pre.is_empty();
+    (major, minor, patch, is_stable, pre)
+}
+
+/// Compares two SemVer-like strings (`"v1.2.0"` vs `"1.10.0"`).
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let pa = parse_semver(a);
+    let pb = parse_semver(b);
+    (pa.0, pa.1, pa.2, pa.3, &pa.4).cmp(&(pb.0, pb.1, pb.2, pb.3, &pb.4))
+}
+
+/// Returns `true` if `candidate` is strictly newer than `current`.
+pub fn is_newer_version(current: &str, candidate: &str) -> bool {
+    compare_versions(candidate, current) == Ordering::Greater
+}
+
+fn apply_mirror_prefix(url: &str, mirror_prefix: &str) -> String {
+    let prefix = mirror_prefix.trim().trim_end_matches('/');
+    if prefix.is_empty() || (!url.starts_with("http://") && !url.starts_with("https://")) {
+        url.to_string()
+    } else {
+        format!("{prefix}/{}", url.trim_start_matches('/'))
+    }
+}
+
+fn is_github_raw_or_release_url(url: &str) -> bool {
+    url.starts_with("https://github.com/") || url.starts_with("https://raw.githubusercontent.com/")
+}
+
+/// Performs an HTTP GET with automatic fallback for GitHub URLs:
+/// - If `mirror_prefix` is configured, tries the user's mirror first, then direct URL.
+/// - Otherwise tries direct URL first, and if it fails on a GitHub URL, tries built-in
+///   public mirrors so users in mainland China can download without VPN.
+fn http_get_with_fallback(
+    url: &str,
+    mirror_prefix: &str,
+    timeout_secs: u64,
+    no_cache: bool,
+) -> Result<ureq::Response, String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let custom = mirror_prefix.trim();
+    if !custom.is_empty() {
+        candidates.push(apply_mirror_prefix(url, custom));
+        candidates.push(url.to_string());
+    } else {
+        candidates.push(url.to_string());
+        if is_github_raw_or_release_url(url) {
+            for &m in FALLBACK_GITHUB_MIRRORS {
+                candidates.push(apply_mirror_prefix(url, m));
+            }
+        }
+    }
+
+    let mut last_err = String::new();
+    for (idx, target) in candidates.iter().enumerate() {
+        // Keep the first attempt snappy when fallback mirrors are available
+        let per_try_timeout = if idx == 0 && candidates.len() > 1 {
+            timeout_secs.min(10)
+        } else {
+            timeout_secs
+        };
+        let mut req = ureq::get(target)
+            .set("User-Agent", concat!("RTools/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(per_try_timeout));
+        if no_cache {
+            req = req.set("Cache-Control", "no-cache");
+        }
+        match req.call() {
+            Ok(resp) => return Ok(resp),
+            Err(e) => last_err = format!("{e}"),
+        }
+    }
+    Err(last_err)
+}
+
 /// Fetches a remote plugin registry JSON from GitHub Raw / jsDelivr / Cloudflare Pages / Gitee.
 pub fn fetch_registry(url: &str) -> Result<RemoteRegistry, String> {
+    fetch_registry_with_mirror(url, "")
+}
+
+/// Fetches a remote plugin registry JSON, optionally routing HTTP(S) URLs through `mirror_prefix`.
+pub fn fetch_registry_with_mirror(url: &str, mirror_prefix: &str) -> Result<RemoteRegistry, String> {
     let url = url.trim();
     if url.is_empty() {
         return Err("请先填写插件源 registry.json 地址".to_string());
@@ -62,9 +180,7 @@ pub fn fetch_registry(url: &str) -> Result<RemoteRegistry, String> {
         return serde_json::from_str(&content).map_err(|e| format!("解析 registry.json 失败: {e}"));
     }
 
-    let resp = ureq::get(url)
-        .timeout(std::time::Duration::from_secs(12))
-        .call()
+    let resp = http_get_with_fallback(url, mirror_prefix, 15, true)
         .map_err(|e| format!("拉取远程插件列表失败: {e}"))?;
     let body = resp
         .into_string()
@@ -72,24 +188,13 @@ pub fn fetch_registry(url: &str) -> Result<RemoteRegistry, String> {
     serde_json::from_str(&body).map_err(|e| format!("解析 registry.json 失败: {e}"))
 }
 
-/// Downloads, verifies (SHA-256), and installs a remote Rust plugin into `%LOCALAPPDATA%\cpui-tools\plugins\<id>\`.
+/// Downloads, verifies (SHA-256), and installs/updates a remote Rust plugin into
+/// `%LOCALAPPDATA%\RTools\plugins\<id>\`.
 pub fn install_remote_plugin(
     entry: &RemotePluginEntry,
     mirror_prefix: &str,
 ) -> Result<InstalledDynamicPlugin, String> {
-    let url = if mirror_prefix.trim().is_empty() {
-        entry.download_url.clone()
-    } else {
-        format!(
-            "{}/{}",
-            mirror_prefix.trim().trim_end_matches('/'),
-            entry.download_url.trim_start_matches('/')
-        )
-    };
-
-    let resp = ureq::get(&url)
-        .timeout(std::time::Duration::from_secs(60))
-        .call()
+    let resp = http_get_with_fallback(&entry.download_url, mirror_prefix, 60, false)
         .map_err(|e| format!("下载插件 {} 失败: {e}", entry.name))?;
 
     let mut bytes = Vec::new();
@@ -97,6 +202,10 @@ pub fn install_remote_plugin(
         .take(64 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("读取插件安装包失败: {e}"))?;
+
+    if bytes.len() < 2 || &bytes[0..2] != b"MZ" {
+        return Err("下载到的文件不是有效的 Windows 可执行程序（可能被防盗链或代理拦截）".to_string());
+    }
 
     if !entry.sha256.trim().is_empty() {
         let mut hasher = Sha256::new();
@@ -115,7 +224,15 @@ pub fn install_remote_plugin(
 
     let exe_name = format!("{}.exe", entry.id);
     let exe_path = plugin_dir.join(&exe_name);
-    std::fs::write(&exe_path, &bytes).map_err(|e| format!("写入插件二进制失败: {e}"))?;
+    let tmp_path = plugin_dir.join(format!("{exe_name}.tmp"));
+    std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入插件临时文件失败: {e}"))?;
+    if exe_path.exists() {
+        let _ = std::fs::remove_file(&exe_path);
+    }
+    std::fs::rename(&tmp_path, &exe_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("替换插件二进制失败: {e}")
+    })?;
 
     let manifest = DynamicPluginManifest {
         id: entry.id.clone(),
@@ -124,7 +241,7 @@ pub fn install_remote_plugin(
         description: entry.description.clone(),
         author: entry.author.clone(),
         keywords: entry.keywords.clone(),
-        features: Vec::new(),
+        features: entry.features.clone(),
         entry: exe_name,
     };
     let manifest_path = plugin_dir.join("plugin.json");
@@ -138,6 +255,124 @@ pub fn install_remote_plugin(
         dir: plugin_dir,
         exe_path,
     })
+}
+
+/// Checks GitHub Releases for the latest RTools desktop release.
+/// Returns `Ok(None)` if the repository has not published any release yet (HTTP 404).
+pub fn check_latest_app_release(current_version: &str) -> Result<Option<AppReleaseInfo>, String> {
+    let api_url = format!("https://api.github.com/repos/{APP_GITHUB_REPO}/releases/latest");
+    let resp = match ureq::get(&api_url)
+        .set("User-Agent", &format!("RTools/{current_version}"))
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(e) => return Err(format!("检查更新失败: {e}")),
+    };
+
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("读取更新信息失败: {e}"))?;
+    let json: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| format!("解析 Release JSON 失败: {e}"))?;
+
+    let tag_name = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    if tag_name.is_empty() {
+        return Ok(None);
+    }
+
+    let version = tag_name.trim_start_matches(['v', 'V']).to_string();
+    let name = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&tag_name)
+        .to_string();
+    let notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let html_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/kevinh458/rtools/releases")
+        .to_string();
+    let published_at = json
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut setup_url: Option<String> = None;
+    let mut portable_url: Option<String> = None;
+    if let Some(assets) = json.get("assets").and_then(|v| v.as_array()) {
+        for asset in assets {
+            let aname = asset
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let dl = asset
+                .get("browser_download_url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let Some(dl) = dl else { continue };
+            if aname.ends_with(".exe") && (aname.contains("setup") || setup_url.is_none()) {
+                setup_url = Some(dl);
+            } else if aname.ends_with(".zip") && aname.contains("portable") {
+                portable_url = Some(dl);
+            }
+        }
+    }
+
+    let has_update = is_newer_version(current_version, &version);
+    Ok(Some(AppReleaseInfo {
+        version,
+        tag_name,
+        name,
+        notes,
+        html_url,
+        setup_url,
+        portable_url,
+        published_at,
+        has_update,
+    }))
+}
+
+/// Downloads a remote installer asset into `%TEMP%\RTools-Update\<filename>`.
+pub fn download_app_installer(
+    url: &str,
+    filename: &str,
+    mirror_prefix: &str,
+) -> Result<PathBuf, String> {
+    let resp = http_get_with_fallback(url, mirror_prefix, 120, false)
+        .map_err(|e| format!("下载安装包失败: {e}"))?;
+
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(128 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("读取安装包数据失败: {e}"))?;
+
+    if filename.to_ascii_lowercase().ends_with(".exe")
+        && (bytes.len() < 2 || &bytes[0..2] != b"MZ")
+    {
+        return Err("下载的安装包无效（可能被网络代理拦截），请尝试在浏览器中下载".to_string());
+    }
+
+    let dir = std::env::temp_dir().join("RTools-Update");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新临时目录失败: {e}"))?;
+    let dest = dir.join(filename);
+    std::fs::write(&dest, &bytes).map_err(|e| format!("保存安装包失败: {e}"))?;
+    Ok(dest)
 }
 
 /// Removes an installed dynamic plugin directory.
@@ -178,4 +413,18 @@ pub fn load_installed_dynamic_plugins() -> Vec<InstalledDynamicPlugin> {
         }
     }
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_works() {
+        assert!(is_newer_version("0.1.0", "0.1.1"));
+        assert!(is_newer_version("v0.1.9", "0.1.10"));
+        assert!(is_newer_version("1.0.0-beta.1", "1.0.0"));
+        assert!(!is_newer_version("1.2.0", "1.2.0"));
+        assert!(!is_newer_version("1.2.1", "1.2.0"));
+    }
 }

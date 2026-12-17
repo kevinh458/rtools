@@ -168,6 +168,7 @@ struct DetachedPluginWindow {
 enum StoreBgEvent {
     RegistryLoaded(Result<RemoteRegistry, String>),
     PluginInstalled(Result<InstalledDynamicPlugin, String>),
+    BatchUpdated { updated: usize, failed: Vec<String> },
 }
 
 pub struct RToolsApp {
@@ -235,6 +236,7 @@ pub struct RToolsApp {
     // Remote plugin store state
     store_settings: StoreSettings,
     remote_registry: Option<RemoteRegistry>,
+    store_auto_fetched: bool,
     store_loading: bool,
     store_status: String,
     store_tx: Sender<StoreBgEvent>,
@@ -264,7 +266,13 @@ impl RToolsApp {
 
         let dynamic_plugins = store::load_installed_dynamic_plugins();
         let dynamic_tokens = build_dynamic_tokens(&dynamic_plugins);
-        let store_settings: StoreSettings = launcher_core::load_json("store_settings.json");
+        let mut store_settings: StoreSettings = launcher_core::load_json("store_settings.json");
+        if store_settings.registry_url.trim().is_empty()
+            || store_settings.registry_url.contains("YOUR_GITHUB_USER")
+        {
+            store_settings.registry_url = store::DEFAULT_REGISTRY_URL.to_string();
+            let _ = launcher_core::save_json("store_settings.json", &store_settings);
+        }
         let (store_tx, store_rx) = mpsc::channel();
 
         let store_tokens = SearchTokens::new(
@@ -356,8 +364,9 @@ impl RToolsApp {
             mode: ViewMode::Home,
             store_settings,
             remote_registry: None,
+            store_auto_fetched: false,
             store_loading: false,
-            store_status: "支持 Cloudflare R2 / Cloudflare Pages / GitHub Raw + jsDelivr / Gitee 免费插件源".to_string(),
+            store_status: "支持 GitHub Releases（直连超时自动尝试加速镜像）/ Cloudflare Pages / R2 插件源".to_string(),
             store_tx,
             store_rx,
             toast: None,
@@ -581,6 +590,9 @@ impl RToolsApp {
         if let Some(ref inst) = self.instance {
             inst.wake_with(app.waker());
         }
+
+        // Non-blocking background check for newer RTools releases on GitHub
+        self.settings_view.trigger_update_check(Some(app.waker()));
     }
 
     fn is_current_plugin_busy(&self) -> bool {
@@ -1043,11 +1055,13 @@ impl RToolsApp {
     fn fetch_remote_registry(&mut self, waker: Option<Waker>) {
         let _ = launcher_core::save_json("store_settings.json", &self.store_settings);
         let url = self.store_settings.registry_url.clone();
+        let mirror = self.store_settings.mirror_prefix.clone();
         let tx = self.store_tx.clone();
         self.store_loading = true;
+        self.store_auto_fetched = true;
         self.store_status = format!("正在拉取插件列表: {url} ...");
         std::thread::spawn(move || {
-            let res = store::fetch_registry(&url);
+            let res = store::fetch_registry_with_mirror(&url, &mirror);
             let _ = tx.send(StoreBgEvent::RegistryLoaded(res));
             if let Some(w) = waker {
                 w.wake();
@@ -1059,10 +1073,35 @@ impl RToolsApp {
         let mirror = self.store_settings.mirror_prefix.clone();
         let tx = self.store_tx.clone();
         self.store_loading = true;
-        self.store_status = format!("正在下载并校验插件 {} ...", entry.name);
+        self.store_status = format!("正在下载并校验插件 {} (v{}) ...", entry.name, entry.version);
         std::thread::spawn(move || {
             let res = store::install_remote_plugin(&entry, &mirror);
             let _ = tx.send(StoreBgEvent::PluginInstalled(res));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
+    fn update_all_plugins(&mut self, entries: Vec<RemotePluginEntry>, waker: Option<Waker>) {
+        if entries.is_empty() || self.store_loading {
+            return;
+        }
+        let mirror = self.store_settings.mirror_prefix.clone();
+        let tx = self.store_tx.clone();
+        let total = entries.len();
+        self.store_loading = true;
+        self.store_status = format!("正在批量更新 {total} 个插件…");
+        std::thread::spawn(move || {
+            let mut updated = 0usize;
+            let mut failed = Vec::new();
+            for entry in entries {
+                match store::install_remote_plugin(&entry, &mirror) {
+                    Ok(_) => updated += 1,
+                    Err(e) => failed.push(format!("{}: {e}", entry.name)),
+                }
+            }
+            let _ = tx.send(StoreBgEvent::BatchUpdated { updated, failed });
             if let Some(w) = waker {
                 w.wake();
             }
@@ -1314,11 +1353,59 @@ impl RToolsApp {
         let waker = Some(ui.waker());
         let t = ui.theme();
 
+        if !self.store_auto_fetched && self.remote_registry.is_none() && !self.store_loading {
+            self.fetch_remote_registry(waker.clone());
+        }
+
+        let installed_versions: std::collections::HashMap<String, String> = self
+            .dynamic_plugins
+            .iter()
+            .map(|d| (d.manifest.id.clone(), d.manifest.version.clone()))
+            .collect();
+        let remote_by_id: std::collections::HashMap<String, RemotePluginEntry> = self
+            .remote_registry
+            .as_ref()
+            .map(|r| {
+                r.plugins
+                    .iter()
+                    .map(|p| (p.id.clone(), p.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let updatable_entries: Vec<RemotePluginEntry> = self
+            .remote_registry
+            .as_ref()
+            .map(|r| {
+                r.plugins
+                    .iter()
+                    .filter(|e| {
+                        installed_versions
+                            .get(&e.id)
+                            .is_some_and(|v| store::is_newer_version(v, &e.version))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut trigger_batch_update = false;
+        let mut to_install_from_installed: Option<RemotePluginEntry> = None;
+
         ui.column().fill().p(14).gap(10).children(|ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 ui.text("远程插件应用市场（零服务器免费托管）").font_semibold();
                 ui.badge("uTools 规范 · 纯 Rust 空闲 0 MB").primary();
                 ui.spacer();
+                if !updatable_entries.is_empty()
+                    && ui
+                        .button(format!("一键更新全部 ({})", updatable_entries.len()))
+                        .primary()
+                        .small()
+                        .clicked()
+                    && !self.store_loading
+                {
+                    trigger_batch_update = true;
+                }
                 if ui.button("打开插件目录").outline().small().clicked() {
                     let dir = launcher_core::plugins_dir();
                     let _ = win_util::shell_open(&dir.to_string_lossy());
@@ -1335,11 +1422,11 @@ impl RToolsApp {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text("插件源:").text_sm().muted().w(52);
                 ui.text_input(&mut self.store_settings.registry_url)
-                    .placeholder("R2 (pub-xxx.r2.dev) / Pages (*.pages.dev) / GitHub+jsDelivr / Gitee / 本地路径")
+                    .placeholder("GitHub Raw / Cloudflare Pages (*.pages.dev) / R2 / 本地路径")
                     .small()
                     .w_fill();
                 if ui
-                    .button(if self.store_loading { "拉取中…" } else { "拉取列表" })
+                    .button(if self.store_loading { "处理中…" } else { "检查更新/刷新" })
                     .primary()
                     .small()
                     .clicked()
@@ -1352,7 +1439,7 @@ impl RToolsApp {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text("加速前缀:").text_sm().muted().w(52);
                 ui.text_input(&mut self.store_settings.mirror_prefix)
-                    .placeholder("可选（使用 R2 / Pages / Gitee 留空直连即可）")
+                    .placeholder("可选（留空默认直连，GitHub 直连超时时自动回退内置加速镜像）")
                     .small()
                     .w_fill();
                 if ui.button("保存源配置").outline().small().clicked() {
@@ -1373,6 +1460,9 @@ impl RToolsApp {
                 let mut open_dyn: Option<usize> = None;
                 let mut remove_id: Option<String> = None;
                 for (i, dp) in self.dynamic_plugins.iter().enumerate() {
+                    let remote_update = remote_by_id
+                        .get(&dp.manifest.id)
+                        .filter(|re| store::is_newer_version(&dp.manifest.version, &re.version));
                     ui.row()
                         .w_fill()
                         .px(10)
@@ -1384,8 +1474,17 @@ impl RToolsApp {
                         .children(|ui| {
                             ui.text(&dp.manifest.name).font_semibold();
                             ui.badge(format_args!("v{}", dp.manifest.version));
+                            if let Some(re) = remote_update {
+                                ui.badge(format_args!("新版 v{}", re.version)).primary();
+                            }
                             ui.text(&dp.manifest.description).text_sm().muted().w_fill();
-                            if ui.button("运行").primary().small().clicked() {
+                            if let Some(re) = remote_update
+                                && ui.button("更新").primary().small().clicked()
+                                && !self.store_loading
+                            {
+                                to_install_from_installed = Some(re.clone());
+                            }
+                            if ui.button("运行").outline().small().clicked() {
                                 open_dyn = Some(i);
                             }
                             if ui.button("卸载").danger().small().clicked() {
@@ -1414,17 +1513,14 @@ impl RToolsApp {
                 if entries.is_empty() {
                     ui.text("远程插件源中暂无插件条目").muted();
                 } else {
-                    let installed_ids: Vec<String> = self
-                        .dynamic_plugins
-                        .iter()
-                        .map(|d| d.manifest.id.clone())
-                        .collect();
                     let mut to_install: Option<RemotePluginEntry> = None;
                     let mut to_uninstall: Option<String> = None;
 
                     ui.list(entries.len()).row_height(56).fill().show(|ui, i| {
                         let e = &entries[i];
-                        let is_installed = installed_ids.contains(&e.id);
+                        let installed_ver = installed_versions.get(&e.id);
+                        let has_update = installed_ver
+                            .is_some_and(|v| store::is_newer_version(v, &e.version));
                         let bg = if i % 2 == 1 {
                             t.background.mix(t.foreground, 0.025)
                         } else {
@@ -1440,7 +1536,16 @@ impl RToolsApp {
                                 ui.column().w_fill().gap(2).children(|ui| {
                                     ui.row().gap(6).items_center().children(|ui| {
                                         ui.text(&e.name).font_semibold();
-                                        ui.badge(format_args!("v{}", e.version));
+                                        if let Some(cur) = installed_ver {
+                                            if has_update {
+                                                ui.badge(format_args!("v{cur} → v{}", e.version))
+                                                    .primary();
+                                            } else {
+                                                ui.badge(format_args!("v{} · 已安装", e.version));
+                                            }
+                                        } else {
+                                            ui.badge(format_args!("v{}", e.version));
+                                        }
                                         ui.text(format_args!("by {}", e.author)).text_sm().muted();
                                         if e.size_kb > 0 {
                                             ui.text(format_args!("{} KB", e.size_kb))
@@ -1450,21 +1555,31 @@ impl RToolsApp {
                                     });
                                     ui.text(&e.description).text_sm().muted();
                                 });
-                                if is_installed {
-                                    if ui.button("重新安装").outline().small().clicked() {
+                                if installed_ver.is_some() {
+                                    if has_update {
+                                        if ui.button("更新").primary().small().clicked()
+                                            && !self.store_loading
+                                        {
+                                            to_install = Some(e.clone());
+                                        }
+                                    } else if ui.button("重新安装").outline().small().clicked()
+                                        && !self.store_loading
+                                    {
                                         to_install = Some(e.clone());
                                     }
                                     if ui.button("卸载").danger().small().clicked() {
                                         to_uninstall = Some(e.id.clone());
                                     }
-                                } else if ui.button("下载安装").primary().small().clicked() {
+                                } else if ui.button("下载安装").primary().small().clicked()
+                                    && !self.store_loading
+                                {
                                     to_install = Some(e.clone());
                                 }
                             });
                     });
 
                     if let Some(entry) = to_install {
-                        self.install_remote(entry, waker);
+                        self.install_remote(entry, waker.clone());
                     }
                     if let Some(id) = to_uninstall {
                         let _ = store::uninstall_plugin(&id);
@@ -1481,12 +1596,18 @@ impl RToolsApp {
                     .rounded_md()
                     .children(|ui| {
                         ui.text("无需域名的 0 成本免费插件托管方案：").font_semibold();
-                        ui.text("1. Cloudflare R2（开启内置 pub-xxx.r2.dev 即可免域名使用，10GB 免费存储 + 零流量费）").text_sm().muted();
-                        ui.text("2. Cloudflare Pages（免域名 + 免绑卡，自带 *.pages.dev 链接，无限流量）").text_sm().muted();
-                        ui.text("3. GitHub Releases + jsDelivr / Gitee Releases（免域名 + 免绑卡）").text_sm().muted();
+                        ui.text("1. GitHub Releases（默认官方源，Actions 增量自动编译，直连失败自动回退加速镜像）").text_sm().muted();
+                        ui.text("2. Cloudflare Pages（免域名 + 免绑卡，国内直连无防盗链，自带 *.pages.dev）").text_sm().muted();
+                        ui.text("3. Cloudflare R2（10GB 免费存储 + 零流量费，自带 pub-xxx.r2.dev）").text_sm().muted();
                     });
             }
         });
+
+        if trigger_batch_update {
+            self.update_all_plugins(updatable_entries, waker.clone());
+        } else if let Some(entry) = to_install_from_installed {
+            self.install_remote(entry, waker);
+        }
     }
 
     fn render_dynamic_plugin(&mut self, idx: usize, ui: &mut Ui<'_>) {
@@ -1905,7 +2026,21 @@ impl App for RToolsApp {
             match evt {
                 StoreBgEvent::RegistryLoaded(Ok(reg)) => {
                     let count = reg.plugins.len();
-                    self.store_status = format!("✓ 已拉取远程插件列表，共 {count} 个可用插件");
+                    let updatable = reg
+                        .plugins
+                        .iter()
+                        .filter(|e| {
+                            self.dynamic_plugins.iter().any(|d| {
+                                d.manifest.id == e.id
+                                    && store::is_newer_version(&d.manifest.version, &e.version)
+                            })
+                        })
+                        .count();
+                    self.store_status = if updatable > 0 {
+                        format!("✓ 已拉取 {count} 个远程插件，其中 {updatable} 个已装插件有新版本可更新")
+                    } else {
+                        format!("✓ 已拉取远程插件列表，共 {count} 个可用插件")
+                    };
                     self.remote_registry = Some(reg);
                 }
                 StoreBgEvent::RegistryLoaded(Err(e)) => {
@@ -1913,13 +2048,28 @@ impl App for RToolsApp {
                 }
                 StoreBgEvent::PluginInstalled(Ok(dp)) => {
                     let name = dp.manifest.name.clone();
+                    let ver = dp.manifest.version.clone();
                     self.reload_dynamic_plugins();
-                    self.store_status = format!("✓ 插件 {name} 安装完成，可直接搜索关键词使用");
+                    self.store_status =
+                        format!("✓ 插件 {name} (v{ver}) 已安装/更新，可直接搜索关键词使用");
                     self.show_toast(self.store_status.clone());
                 }
                 StoreBgEvent::PluginInstalled(Err(e)) => {
                     self.store_status = format!("✗ {e}");
                     self.show_toast(e);
+                }
+                StoreBgEvent::BatchUpdated { updated, failed } => {
+                    self.reload_dynamic_plugins();
+                    if failed.is_empty() {
+                        self.store_status = format!("✓ 已完成批量更新，共更新 {updated} 个插件");
+                    } else {
+                        self.store_status = format!(
+                            "已更新 {updated} 个插件，{} 个失败：{}",
+                            failed.len(),
+                            failed.join("；")
+                        );
+                    }
+                    self.show_toast(self.store_status.clone());
                 }
             }
         }
@@ -2539,6 +2689,7 @@ impl App for RToolsApp {
                             self.app_index.is_scanning(),
                             &self.plugins,
                             &self.dynamic_plugins,
+                            &self.store_settings.mirror_prefix,
                             waker.clone(),
                         );
                         if act.hotkey_changed {
