@@ -98,6 +98,17 @@ impl HotkeyPreset {
         }
     }
 
+    /// Returns `(vk_code, alt, ctrl, shift)` for Win32 low-level hotkey interception.
+    pub fn to_win32_vk_mods(&self) -> (u32, bool, bool, bool) {
+        match self {
+            Self::AltSpace => (0x20, true, false, false),
+            Self::CtrlSpace => (0x20, false, true, false),
+            Self::CtrlAltSpace => (0x20, true, true, false),
+            Self::AltQ => (b'Q' as u32, true, false, false),
+            Self::AltR => (b'R' as u32, true, false, false),
+        }
+    }
+
     pub fn to_shortcut(&self) -> cpui::Shortcut {
         use cpui::{Key, Mods, Shortcut};
         match self {

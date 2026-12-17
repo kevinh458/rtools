@@ -367,19 +367,19 @@ impl SettingsViewState {
 
                 ui.separator();
 
-                // Auto-clear query delay
+                // Auto-clear query & auto-return home delay
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text("隐藏后自动清空搜索框").font_medium();
-                        ui.text("决定隐藏主窗口后保留上次输入内容的时间")
+                        ui.text("隐藏后自动返回首页并清空搜索").font_medium();
+                        ui.text("主窗口隐藏超过设定时间后，下次呼出自动回到主搜索框并清空输入")
                             .text_sm()
                             .muted();
                     });
                     let delays: &[(u32, &str)] = &[
-                        (0, "立即清空"),
+                        (0, "立即重置"),
                         (60, "1 分钟后"),
                         (180, "3 分钟后"),
-                        (u32::MAX, "永不自动清空"),
+                        (u32::MAX, "永不自动重置"),
                     ];
                     let mut idx = delays
                         .iter()

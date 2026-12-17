@@ -193,6 +193,13 @@ pub trait BuiltinPlugin {
     /// Called when the user leaves this plugin or hides the launcher window.
     fn on_exit(&mut self) {}
 
+    /// Returns `true` when the plugin has an active foreground/background workflow
+    /// (e.g. recording screen or picking a region) so the host should not auto-reset
+    /// back to Home on hide timeout.
+    fn is_busy(&self) -> bool {
+        false
+    }
+
     /// Called when the top sub-input changes (for plugins with `uses_sub_input = true`).
     fn on_query_change(&mut self, _query: &str, _ctx: &mut PluginCtx) {}
 

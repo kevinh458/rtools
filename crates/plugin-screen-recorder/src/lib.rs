@@ -348,7 +348,7 @@ impl ScreenRecorderPlugin {
                 };
                 if self.cfg.window_capture_by_rect {
                     // Bring target window to front and grab its latest coordinates (works even for Chrome/Electron/GPU windows!)
-                    win_util::force_focus_hwnd(win.hwnd);
+                    win_util::force_focus_hwnd(win.hwnd, false);
                     let (wx, wy, ww, wh) = win_util::get_window_rect(win.hwnd)
                         .unwrap_or((win.x, win.y, win.width, win.height));
                     let w_even = (ww.max(64) as u32) & !1;
@@ -639,6 +639,10 @@ impl BuiltinPlugin for ScreenRecorderPlugin {
         self.refresh_sources(ctx.waker.clone());
     }
 
+    fn is_busy(&self) -> bool {
+        self.recording.is_some() || self.countdown_until.is_some() || self.picking_region
+    }
+
     fn poll(&mut self, ctx: &mut PluginCtx) {
         while let Ok(evt) = self.bg_rx.try_recv() {
             match evt {
@@ -745,7 +749,9 @@ impl BuiltinPlugin for ScreenRecorderPlugin {
 
                     if ui.button("保存目录").outline().small().clicked() {
                         let _ = std::fs::create_dir_all(self.cfg.output_dir.trim());
-                        let _ = win_util::shell_open(self.cfg.output_dir.trim());
+                        if win_util::shell_open(self.cfg.output_dir.trim()).is_ok() {
+                            ctx.hide_window();
+                        }
                     }
                     if ui.button("● 开始录屏").primary().clicked() {
                         self.request_start(ctx);
@@ -1105,11 +1111,15 @@ impl BuiltinPlugin for ScreenRecorderPlugin {
                             });
                     }
 
-                    if let Some(p) = open_path {
-                        let _ = win_util::shell_open(&p);
+                    if let Some(p) = open_path
+                        && win_util::shell_open(&p).is_ok()
+                    {
+                        ctx.hide_window();
                     }
-                    if let Some(p) = reveal_path {
-                        let _ = win_util::reveal_in_explorer(&p);
+                    if let Some(p) = reveal_path
+                        && win_util::reveal_in_explorer(&p).is_ok()
+                    {
+                        ctx.hide_window();
                     }
                     if let Some(p) = copy_file_path {
                         match win_util::copy_file_to_clipboard(&p) {

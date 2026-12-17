@@ -3,8 +3,12 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
+use std::thread::{self, JoinHandle};
 
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
@@ -13,6 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITORINFOEXW, MonitorFromPoint,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -21,13 +26,21 @@ use windows_sys::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    SendInput, SetActiveWindow, SetFocus, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
+    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, LWA_ALPHA, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW,
+    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
+    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
+    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_USER, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -239,14 +252,34 @@ pub fn set_window_alpha(hwnd_raw: isize, alpha: u8, release_layered: bool) {
     }
 }
 
-/// Reliably brings `hwnd_raw` to foreground and grabs keyboard focus even when invoked
-/// from a global hotkey while another elevated or fullscreen-ish app is active.
-pub fn force_focus_hwnd(hwnd_raw: isize) {
+/// Returns whether `hwnd_raw` is currently visible at the Win32 level (`WS_VISIBLE`).
+pub fn is_hwnd_visible(hwnd_raw: isize) -> bool {
     if hwnd_raw == 0 {
-        return;
+        return false;
+    }
+    unsafe { IsWindowVisible(hwnd_raw as HWND) != 0 }
+}
+
+/// Returns whether `hwnd_raw` is currently the active Windows foreground window.
+pub fn is_hwnd_foreground(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe { GetForegroundWindow() == hwnd_raw as HWND }
+}
+
+/// Reliably brings an already-visible `hwnd_raw` to foreground and grabs keyboard focus
+/// even when invoked from a global hotkey while another app (including UWP/elevated) is active.
+/// Returns `true` if `hwnd_raw` is now the Windows foreground window.
+pub fn force_focus_hwnd(hwnd_raw: isize, keep_topmost: bool) -> bool {
+    if hwnd_raw == 0 {
+        return false;
     }
     let hwnd = hwnd_raw as HWND;
     unsafe {
+        if IsIconic(hwnd) != 0 {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let fg = GetForegroundWindow();
         let fg_tid = if !fg.is_null() {
             GetWindowThreadProcessId(fg, std::ptr::null_mut())
@@ -254,11 +287,62 @@ pub fn force_focus_hwnd(hwnd_raw: isize) {
             0
         };
         let cur_tid = GetCurrentThreadId();
-        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+
+        // Briefly lift Z-order so the launcher cleanly rises above normal windows before activation
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        if !keep_topmost {
+            let _ = SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        }
+
         let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        let _ = SetFocus(hwnd);
         if attached {
             let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+
+        // Fallback when Windows Foreground Lock or UIPI rejected SetForegroundWindow:
+        // inject a harmless unassigned key-up (0xFF, NEVER Alt/Ctrl/Shift/Win so physically held
+        // hotkey modifiers stay intact; GlobalHotkeyHook also ignores LLKHF_INJECTED) to satisfy
+        // Windows' foreground activation check, then activate & focus again.
+        if GetForegroundWindow() != hwnd {
+            let dummy = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0xFF,
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            };
+            let _ = SendInput(1, &dummy, std::mem::size_of::<INPUT>() as i32);
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetActiveWindow(hwnd);
+            let _ = SetFocus(hwnd);
+        }
+
+        GetForegroundWindow() == hwnd
+    }
+}
+
+/// Ensures Win32 keyboard focus is attached to `hwnd_raw` whenever it is already the foreground
+/// window (e.g. after modal OS window dragging or non-client transitions).
+pub fn ensure_hwnd_keyboard_focus(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        if GetForegroundWindow() == hwnd && GetFocus() != hwnd {
+            let _ = SetFocus(hwnd);
         }
     }
 }
@@ -543,5 +627,231 @@ fn query_process_name(pid: u32) -> Option<String> {
             .file_name()
             .and_then(|s| s.to_str())
             .map(|s| s.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level Global Hotkey Hook (WH_KEYBOARD_LL)
+// ---------------------------------------------------------------------------
+// Uses physical hardware modifier state (`LLKHF_ALTDOWN` + `GetAsyncKeyState`) so holding `Alt`
+// across focus transitions and tapping `Space` repeatedly ALWAYS toggles cleanly without ever
+// leaking spaces into the focused search box (matching uTools behavior).
+
+const LLKHF_INJECTED: u32 = 0x10;
+const LLKHF_ALTDOWN: u32 = 0x20;
+const MOD_MASK_ALT: u32 = 1 << 0;
+const MOD_MASK_CTRL: u32 = 1 << 1;
+const MOD_MASK_SHIFT: u32 = 1 << 2;
+
+static HOOK_TARGET_VK: AtomicU32 = AtomicU32::new(0);
+static HOOK_TARGET_MODS: AtomicU32 = AtomicU32::new(0);
+static HOOK_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_SWALLOWED_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_ALT_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_WIN_DOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_SINK: Mutex<Option<(Sender<()>, cpui::Waker)>> = Mutex::new(None);
+
+fn encode_mods(alt: bool, ctrl: bool, shift: bool) -> u32 {
+    let mut m = 0;
+    if alt {
+        m |= MOD_MASK_ALT;
+    }
+    if ctrl {
+        m |= MOD_MASK_CTRL;
+    }
+    if shift {
+        m |= MOD_MASK_SHIFT;
+    }
+    m
+}
+
+unsafe fn async_down(vk: u16) -> bool {
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000) != 0
+}
+
+unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let msg = wparam as u32;
+        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+        let is_injected = (kb.flags & LLKHF_INJECTED) != 0;
+
+        // Track physical modifier transitions directly inside WH_KEYBOARD_LL.
+        // Ignore software-injected modifier releases (LLKHF_INJECTED) so focus helpers
+        // that synthesize Alt-up cannot desynchronize a physically held Alt key!
+        let vk = kb.vkCode as u16;
+        if (is_down || is_up) && !is_injected {
+            if vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU {
+                HOOK_ALT_DOWN.store(is_down, Ordering::SeqCst);
+            } else if vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL {
+                HOOK_CTRL_DOWN.store(is_down, Ordering::SeqCst);
+            } else if vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT {
+                HOOK_SHIFT_DOWN.store(is_down, Ordering::SeqCst);
+            } else if vk == VK_LWIN || vk == VK_RWIN {
+                HOOK_WIN_DOWN.store(is_down, Ordering::SeqCst);
+            }
+        }
+
+        let target_vk = HOOK_TARGET_VK.load(Ordering::Relaxed);
+        if target_vk != 0 && kb.vkCode == target_vk {
+            if is_down {
+                let alt_flag = (kb.flags & LLKHF_ALTDOWN) != 0;
+                let alt_async = unsafe {
+                    async_down(VK_MENU) || async_down(VK_LMENU) || async_down(VK_RMENU)
+                };
+                let alt_tracked = HOOK_ALT_DOWN.load(Ordering::Relaxed);
+                let alt = alt_flag || alt_async || alt_tracked;
+
+                let ctrl_async = unsafe {
+                    async_down(VK_CONTROL) || async_down(VK_LCONTROL) || async_down(VK_RCONTROL)
+                };
+                if !ctrl_async {
+                    HOOK_CTRL_DOWN.store(false, Ordering::Relaxed);
+                }
+                let ctrl = ctrl_async || HOOK_CTRL_DOWN.load(Ordering::Relaxed);
+
+                let shift_async = unsafe {
+                    async_down(VK_SHIFT) || async_down(VK_LSHIFT) || async_down(VK_RSHIFT)
+                };
+                if !shift_async {
+                    HOOK_SHIFT_DOWN.store(false, Ordering::Relaxed);
+                }
+                let shift = shift_async || HOOK_SHIFT_DOWN.load(Ordering::Relaxed);
+
+                let win_async = unsafe { async_down(VK_LWIN) || async_down(VK_RWIN) };
+                if !win_async {
+                    HOOK_WIN_DOWN.store(false, Ordering::Relaxed);
+                }
+                let win = win_async || HOOK_WIN_DOWN.load(Ordering::Relaxed);
+
+                let cur_mods = encode_mods(alt, ctrl, shift);
+                let need_mods = HOOK_TARGET_MODS.load(Ordering::Relaxed);
+
+                if !win && cur_mods == need_mods {
+                    let already_down = HOOK_TRIGGER_DOWN.swap(true, Ordering::SeqCst);
+                    HOOK_SWALLOWED_DOWN.store(true, Ordering::SeqCst);
+                    if !already_down
+                        && let Ok(guard) = HOOK_SINK.try_lock()
+                        && let Some((ref tx, ref waker)) = *guard
+                    {
+                        let _ = tx.send(());
+                        waker.wake();
+                    }
+                    // Swallow BOTH initial press and auto-repeat so no stray keystroke
+                    // (e.g. space) ever leaks into the search box or triggers system menu.
+                    return 1;
+                }
+            } else if is_up {
+                HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
+                if HOOK_SWALLOWED_DOWN.swap(false, Ordering::SeqCst) {
+                    return 1;
+                }
+            }
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Dedicated Win32 low-level keyboard hook thread for reliable global hotkey interception.
+pub struct GlobalHotkeyHook {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+    rx: Receiver<()>,
+}
+
+impl GlobalHotkeyHook {
+    pub fn start(
+        vk: u32,
+        alt: bool,
+        ctrl: bool,
+        shift: bool,
+        waker: cpui::Waker,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        HOOK_TARGET_VK.store(vk, Ordering::SeqCst);
+        HOOK_TARGET_MODS.store(encode_mods(alt, ctrl, shift), Ordering::SeqCst);
+        HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
+        HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
+        HOOK_ALT_DOWN.store(false, Ordering::SeqCst);
+        HOOK_CTRL_DOWN.store(false, Ordering::SeqCst);
+        HOOK_SHIFT_DOWN.store(false, Ordering::SeqCst);
+        HOOK_WIN_DOWN.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = HOOK_SINK.lock() {
+            *guard = Some((tx, waker));
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
+        let thread = thread::Builder::new()
+            .name("rtools-ll-hotkey".into())
+            .spawn(move || unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+                let tid = GetCurrentThreadId();
+                let hmod = GetModuleHandleW(std::ptr::null());
+                let hook: HHOOK = SetWindowsHookExW(
+                    WH_KEYBOARD_LL,
+                    Some(ll_keyboard_proc),
+                    hmod,
+                    0,
+                );
+                if hook.is_null() {
+                    let _ = ready_tx.send(None);
+                    return;
+                }
+                let _ = ready_tx.send(Some(tid));
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+            })
+            .ok()?;
+
+        let tid = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .ok()
+            .flatten()?;
+
+        Some(Self {
+            thread_id: tid,
+            thread: Some(thread),
+            rx,
+        })
+    }
+
+    pub fn update_hotkey(&self, vk: u32, alt: bool, ctrl: bool, shift: bool) {
+        HOOK_TARGET_VK.store(vk, Ordering::SeqCst);
+        HOOK_TARGET_MODS.store(encode_mods(alt, ctrl, shift), Ordering::SeqCst);
+        HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
+        HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
+    }
+
+    /// Returns `true` if at least one hotkey press occurred since the last poll.
+    pub fn poll_triggered(&self) -> bool {
+        let mut fired = false;
+        while self.rx.try_recv().is_ok() {
+            fired = true;
+        }
+        fired
+    }
+}
+
+impl Drop for GlobalHotkeyHook {
+    fn drop(&mut self) {
+        HOOK_TARGET_VK.store(0, Ordering::SeqCst);
+        HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
+        HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = HOOK_SINK.lock() {
+            *guard = None;
+        }
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
     }
 }

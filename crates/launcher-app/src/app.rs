@@ -172,8 +172,10 @@ enum StoreBgEvent {
 
 pub struct RToolsApp {
     instance: Option<SingleInstance>,
+    hotkey_hook: Option<win_util::GlobalHotkeyHook>,
     shortcuts: Option<GlobalShortcuts>,
     registered_hotkey: HotkeyPreset,
+    last_hotkey_at: Option<Instant>,
     tray: Option<Tray>,
     desktop_initialized: bool,
     logo_bitmap: Bitmap,
@@ -190,9 +192,11 @@ pub struct RToolsApp {
     last_window_height: f32,
     input_press_origin: Option<(f32, f32)>,
     hidden_at: Option<Instant>,
+    hidden_by_blur_at: Option<Instant>,
     shown_at: Option<Instant>,
     fade_in_start: Option<Instant>,
     pending_reposition: bool,
+    pending_force_focus: bool,
     was_window_focused: bool,
 
     // Core search & cached NavGrid
@@ -305,8 +309,10 @@ impl RToolsApp {
 
         Self {
             instance,
+            hotkey_hook: None,
             shortcuts: None,
             registered_hotkey,
+            last_hotkey_at: None,
             tray: None,
             desktop_initialized: false,
             logo_bitmap: icon_util::generate_rtools_bitmap(48),
@@ -319,10 +325,12 @@ impl RToolsApp {
             last_window_height: 460.0,
             input_press_origin: None,
             hidden_at: None,
+            hidden_by_blur_at: None,
             shown_at: Some(Instant::now()),
             fade_in_start: None,
             pending_reposition: false,
-            was_window_focused: true,
+            pending_force_focus: true,
+            was_window_focused: false,
             app_index,
             query: String::new(),
             sub_query: String::new(),
@@ -376,14 +384,30 @@ impl RToolsApp {
     }
 
     fn register_global_hotkey(&mut self, waker: Waker) {
+        let (vk, alt, ctrl, shift) = self.settings.hotkey.to_win32_vk_mods();
+        if let Some(ref hook) = self.hotkey_hook {
+            hook.update_hotkey(vk, alt, ctrl, shift);
+        } else {
+            self.hotkey_hook =
+                win_util::GlobalHotkeyHook::start(vk, alt, ctrl, shift, waker.clone());
+        }
+
+        // Keep Win32 RegisterHotKey as UIPI fallback when an elevated (Admin) window is focused.
         self.shortcuts = None;
         if let Ok(gs) = GlobalShortcuts::new("io.rtools.launcher") {
             let sc = self.settings.hotkey.to_shortcut();
-            let _ = gs.register(sc, "显示/隐藏 RTools 启动器");
+            if let Err(err) = gs.register(sc, "显示/隐藏 RTools 启动器")
+                && self.hotkey_hook.is_none()
+            {
+                self.show_toast(format!(
+                    "全局快捷键 {} 注册失败（可能已被其他程序占用）: {err}",
+                    self.settings.hotkey.label()
+                ));
+            }
             gs.wake_with(waker);
             self.shortcuts = Some(gs);
-            self.registered_hotkey = self.settings.hotkey;
         }
+        self.registered_hotkey = self.settings.hotkey;
     }
 
     fn enter_builtin(&mut self, idx: usize, initial_query: &str, waker: Option<Waker>) {
@@ -494,6 +518,11 @@ impl RToolsApp {
         }
         self.mode = ViewMode::Home;
         self.sub_query.clear();
+        self.query.clear();
+        self.sel_row = 0;
+        self.sel_col = 0;
+        self.apps_expanded = false;
+        self.invalidate_grid();
     }
 
     fn apply_host_actions(&mut self, ctx: PluginCtx) {
@@ -519,7 +548,8 @@ impl RToolsApp {
             self.want_focus_input = true;
         }
         if ctx.actions.hide_window {
-            self.leave_current_plugin();
+            // Mirrors utools.hideMainWindow(): hide main window immediately without destroying
+            // the active plugin state (auto-reset timeout handles returning to Home later).
             self.want_hide_window = true;
         }
     }
@@ -553,16 +583,25 @@ impl RToolsApp {
         }
     }
 
+    fn is_current_plugin_busy(&self) -> bool {
+        matches!(self.mode, ViewMode::BuiltinPlugin(idx) if idx < self.plugins.len() && self.plugins[idx].is_busy())
+    }
+
     fn prepare_show_main(&mut self, app: &mut AppControl<'_>) {
-        // Auto-clear search query if hidden longer than configured delay
+        // uTools-style auto-reset: if hidden longer than configured delay, clear search query
+        // and auto-return to the main search box (unless active plugin has an ongoing task).
         if let Some(hidden_at) = self.hidden_at.take() {
             let delay = self.settings.clear_query_delay_secs;
             if delay != u32::MAX && hidden_at.elapsed().as_secs() >= delay as u64 {
-                self.query.clear();
-                self.sel_row = 0;
-                self.sel_col = 0;
-                self.apps_expanded = false;
-                self.invalidate_grid();
+                if !matches!(self.mode, ViewMode::Home) && !self.is_current_plugin_busy() {
+                    self.leave_current_plugin();
+                } else {
+                    self.query.clear();
+                    self.sel_row = 0;
+                    self.sel_col = 0;
+                    self.apps_expanded = false;
+                    self.invalidate_grid();
+                }
             }
         }
 
@@ -576,17 +615,30 @@ impl RToolsApp {
         }
 
         self.ensure_nav_grid();
+        self.want_hide_window = false;
+        self.hidden_by_blur_at = None;
+        self.was_window_focused = false;
         self.shown_at = Some(Instant::now());
         self.pending_reposition = true;
+        self.pending_force_focus = true;
+        // NOTE: Do NOT call `app.focus_window(Window::MAIN)` here!
+        // winit's `focus_window()` calls `SendInput(VK_LMENU DOWN + VK_LMENU UP)`,
+        // which synthetically releases the user's physically held Alt key!
+        // Instead, we acquire foreground focus cleanly via `win_util::force_focus_hwnd`.
         app.show_window(Window::MAIN);
-        app.focus_window(Window::MAIN);
-        if let Some(hwnd) = self.main_hwnd {
-            win_util::force_focus_hwnd(hwnd);
+        // If already visible (e.g. unfocused behind another app), lift & focus immediately
+        if let Some(hwnd) = self.main_hwnd
+            && win_util::is_hwnd_visible(hwnd)
+        {
+            let _ = win_util::force_focus_hwnd(hwnd, self.main_pinned);
         }
         self.want_focus_input = true;
     }
 
     fn perform_hide_main(&mut self, app: &mut AppControl<'_>) {
+        self.want_hide_window = false;
+        self.pending_force_focus = false;
+        self.hidden_by_blur_at = None;
         self.hidden_at = Some(Instant::now());
         self.fade_in_start = None;
         self.was_window_focused = false;
@@ -594,6 +646,43 @@ impl RToolsApp {
             win_util::set_window_alpha(hwnd, 255, true);
         }
         app.hide_window(Window::MAIN);
+    }
+
+    fn hide_main_in_ui(&mut self, ui: &mut Ui<'_>) {
+        self.want_hide_window = false;
+        self.pending_force_focus = false;
+        self.hidden_at = Some(Instant::now());
+        self.fade_in_start = None;
+        self.was_window_focused = false;
+        if let Some(hwnd) = self.main_hwnd {
+            win_util::set_window_alpha(hwnd, 255, true);
+        }
+        ui.hide_window();
+    }
+
+    fn render_main_pin_button(&mut self, ui: &mut Ui<'_>) {
+        let pin_btn = ui
+            .button("")
+            .icon(IconName::Pin)
+            .icon_only()
+            .small()
+            .tooltip(if self.main_pinned {
+                "取消置顶（恢复失焦自动隐藏）"
+            } else {
+                "窗口置顶（失焦不自动隐藏）"
+            });
+        let pin_resp = if self.main_pinned {
+            pin_btn.primary().response()
+        } else {
+            pin_btn.ghost().response()
+        };
+        if pin_resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if pin_resp.clicked() {
+            self.main_pinned = !self.main_pinned;
+            ui.set_always_on_top(self.main_pinned);
+        }
     }
 
     /// Rebuilds the cached `NavGrid` ONLY when query, app index, settings, or expansion state changes.
@@ -1538,8 +1627,10 @@ impl RToolsApp {
                                     .small()
                                     .w(input_w)
                                     .response();
-                                handle_input_drag(ui, &resp, &mut dw.input_press_origin);
-                                if dw.want_focus {
+                                if handle_input_drag(ui, &resp, &mut dw.input_press_origin) {
+                                    dw.want_focus = true;
+                                }
+                                if dw.want_focus || !resp.focused() {
                                     ui.focus(&resp);
                                     dw.want_focus = false;
                                 }
@@ -1559,7 +1650,7 @@ impl RToolsApp {
                                     .h_fill()
                                     .drag_window()
                                     .children_with_response(|_| {});
-                                if blank_resp.clicked() {
+                                if blank_resp.pressed() || blank_resp.clicked() {
                                     dw.want_focus = true;
                                 }
                             } else {
@@ -1698,20 +1789,37 @@ impl App for RToolsApp {
             }
         }
 
-        let mut toggle_window = false;
+        let mut hotkey_toggle = false;
+        if let Some(ref hook) = self.hotkey_hook
+            && hook.poll_triggered()
+        {
+            hotkey_toggle = true;
+        }
         if let Some(ref gs) = self.shortcuts {
             for evt in gs.events() {
                 if matches!(evt, HotkeyEvent::Pressed(_)) {
-                    toggle_window = true;
+                    hotkey_toggle = true;
                 }
             }
         }
+        if hotkey_toggle {
+            let now = Instant::now();
+            if self
+                .last_hotkey_at
+                .is_some_and(|prev| now.duration_since(prev) < Duration::from_millis(50))
+            {
+                hotkey_toggle = false;
+            } else {
+                self.last_hotkey_at = Some(now);
+            }
+        }
 
+        let mut tray_toggle = false;
         let mut tray_actions: Vec<String> = Vec::new();
         if let Some(ref tray) = self.tray {
             for evt in tray.events() {
                 match evt {
-                    TrayEvent::Clicked => toggle_window = true,
+                    TrayEvent::Clicked => tray_toggle = true,
                     TrayEvent::Menu(id) => tray_actions.push(id),
                     _ => {}
                 }
@@ -1720,7 +1828,7 @@ impl App for RToolsApp {
 
         for act in tray_actions {
             match act.as_str() {
-                "toggle" => toggle_window = true,
+                "toggle" => tray_toggle = true,
                 "settings" => {
                     self.leave_current_plugin();
                     self.mode = ViewMode::Settings;
@@ -1754,18 +1862,42 @@ impl App for RToolsApp {
             }
         }
 
-        if self.want_hide_window {
-            self.want_hide_window = false;
-            self.perform_hide_main(app);
-        } else if show_and_focus {
+        let main_visible =
+            app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN);
+        let main_foreground = self
+            .main_hwnd
+            .is_some_and(win_util::is_hwnd_foreground);
+        let just_shown = self
+            .shown_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+
+        if show_and_focus {
             self.prepare_show_main(app);
-        } else if toggle_window {
-            if app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN) {
-                self.leave_current_plugin();
+        } else if hotkey_toggle {
+            // uTools-grade hotkey toggle:
+            // - Hide when main window is visible AND currently foreground (or just summoned).
+            // - Whenever hidden, minimized, or unfocused behind another window, 1 press immediately
+            //   summons and focuses RTools (never requiring 2 presses!).
+            if main_visible && (main_foreground || just_shown) {
                 self.perform_hide_main(app);
             } else {
                 self.prepare_show_main(app);
             }
+        } else if tray_toggle {
+            // Avoid immediately bouncing back open if clicking the tray icon just triggered blur-hide
+            let just_blurred = self
+                .hidden_by_blur_at
+                .take()
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+            if !just_blurred {
+                if main_visible {
+                    self.perform_hide_main(app);
+                } else {
+                    self.prepare_show_main(app);
+                }
+            }
+        } else if self.want_hide_window {
+            self.perform_hide_main(app);
         }
 
         while let Ok(evt) = self.store_rx.try_recv() {
@@ -1799,6 +1931,10 @@ impl App for RToolsApp {
             let mut ctx = PluginCtx::for_plugin(pid, Some(app.waker()), self.is_dark_effective());
             self.plugins[idx].poll(&mut ctx);
             self.apply_host_actions(ctx);
+        }
+
+        if self.want_hide_window {
+            self.perform_hide_main(app);
         }
     }
 
@@ -1846,8 +1982,40 @@ impl App for RToolsApp {
             }
         }
 
-        // Remember window position if user moved it
-        if self.settings.window_place == WindowPlaceMode::RememberLast
+        // Ensure reliable Win32 foreground activation AFTER cpui unhides the HWND
+        // (calling SetForegroundWindow before window.set_visible(true) is ignored by Windows).
+        // Retry briefly until the HWND is actually foreground AND cpui reports window focus.
+        if self.pending_force_focus {
+            let timed_out = self
+                .shown_at
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(600));
+            if timed_out {
+                self.pending_force_focus = false;
+            } else if let Some(hwnd) = self.main_hwnd {
+                if win_util::is_hwnd_visible(hwnd) {
+                    let is_fg = if win_util::is_hwnd_foreground(hwnd) {
+                        win_util::ensure_hwnd_keyboard_focus(hwnd);
+                        true
+                    } else {
+                        win_util::force_focus_hwnd(hwnd, self.main_pinned)
+                    };
+                    if is_fg && ui.window_focused() {
+                        self.pending_force_focus = false;
+                        self.want_focus_input = true;
+                    } else {
+                        ui.request_repaint_after(Duration::from_millis(25));
+                    }
+                } else {
+                    ui.request_repaint();
+                }
+            } else {
+                self.pending_force_focus = false;
+            }
+        }
+
+        // Remember window position if user moved it (skip while pending_reposition is queued)
+        if !self.pending_reposition
+            && self.settings.window_place == WindowPlaceMode::RememberLast
             && let Some((px, py)) = ui.window_position()
         {
             let pos = (px.round() as i32, py.round() as i32);
@@ -1856,22 +2024,34 @@ impl App for RToolsApp {
             }
         }
 
-        // Auto-hide on blur (like uTools!) with a 240ms grace period right after showing
-        let focused_now = ui.window_focused();
+        // uTools-grade auto-hide on blur across ALL main window views (Home, embedded plugins,
+        // Store, Settings) unless pinned; detached windows are independent and unaffected.
+        let hwnd_fg = self.main_hwnd.is_some_and(win_util::is_hwnd_foreground);
+        if !self.want_hide_window
+            && hwnd_fg
+            && let Some(hwnd) = self.main_hwnd
+        {
+            win_util::ensure_hwnd_keyboard_focus(hwnd);
+        }
+        let focused_now = ui.window_focused() || hwnd_fg;
+        if focused_now && !self.was_window_focused {
+            self.want_focus_input = true;
+        }
         if self.settings.auto_hide_on_blur
             && !self.main_pinned
+            && !self.pending_force_focus
             && self.was_window_focused
             && !focused_now
-            && matches!(self.mode, ViewMode::Home)
             && self
                 .shown_at
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(240))
         {
             self.was_window_focused = false;
+            self.hidden_by_blur_at = Some(Instant::now());
             self.want_hide_window = true;
-            return;
+        } else {
+            self.was_window_focused = focused_now;
         }
-        self.was_window_focused = focused_now;
 
         if let Some((_, until)) = &self.toast {
             if Instant::now() >= *until {
@@ -1883,23 +2063,26 @@ impl App for RToolsApp {
 
         let waker = Some(ui.waker());
 
-        // Ctrl+, -> Quick open uTools-style Settings page
-        if ui.shortcut_pressed(Shortcut::command(',')) {
-            self.leave_current_plugin();
-            self.mode = ViewMode::Settings;
-            return;
+        if !self.want_hide_window {
+            // Ctrl+, -> Quick open uTools-style Settings page
+            if ui.shortcut_pressed(Shortcut::command(',')) {
+                self.leave_current_plugin();
+                self.mode = ViewMode::Settings;
+            }
+
+            // Ctrl+D inside a built-in plugin -> Detach into independent window & hide main window
+            if let ViewMode::BuiltinPlugin(idx) = self.mode
+                && ui.shortcut_pressed(Shortcut::command('d'))
+            {
+                self.detach_builtin(idx, ui);
+            }
         }
 
-        // Ctrl+D inside a built-in plugin -> Detach into independent window & hide main window
-        if let ViewMode::BuiltinPlugin(idx) = self.mode
-            && ui.shortcut_pressed(Shortcut::command('d'))
-        {
-            self.detach_builtin(idx, ui);
-            return;
-        }
-
-        // Esc key behavior
-        if ui.take_key(Key::Escape) {
+        // Esc key behavior (uTools tiered dismiss):
+        // - In plugin / Store / Settings: exit back to clean Home search bar
+        // - In Home with non-empty query: clear query & reset selection
+        // - In Home with empty query: immediately hide main window!
+        if !self.want_hide_window && ui.take_key(Key::Escape) {
             match self.mode {
                 ViewMode::Home => {
                     if !self.query.is_empty() {
@@ -1908,6 +2091,7 @@ impl App for RToolsApp {
                         self.sel_col = 0;
                         self.apps_expanded = false;
                         self.invalidate_grid();
+                        self.want_focus_input = true;
                     } else {
                         self.want_hide_window = true;
                     }
@@ -1920,7 +2104,9 @@ impl App for RToolsApp {
         }
 
         // Build/fetch cached NavGrid and consume arrow keys & Enter BEFORE text_input
-        if matches!(self.mode, ViewMode::Home) {
+        if !self.want_hide_window && matches!(self.mode, ViewMode::Home) {
+            // Prevent Tab from moving focus off the Home search box onto secondary buttons.
+            let _ = ui.take_key(Key::Tab);
             self.ensure_nav_grid();
             self.grid_cache.clamp(&mut self.sel_row, &mut self.sel_col);
             if self.grid_cache.total_rows() > 0 {
@@ -1944,20 +2130,21 @@ impl App for RToolsApp {
                     && let Some(chosen) = self.grid_cache.get(self.sel_row, self.sel_col).cloned()
                 {
                     self.execute_grid_action(chosen, waker.clone());
-                    return;
                 }
             }
         }
 
         // Let active plugin consume Up/Down/Enter/Tab before sub-input
-        if let ViewMode::BuiltinPlugin(idx) = self.mode
+        if !self.want_hide_window
+            && let ViewMode::BuiltinPlugin(idx) = self.mode
             && idx < self.plugins.len()
         {
             let pid = self.plugins[idx].meta().id;
             let mut ctx = PluginCtx::for_plugin(pid, waker.clone(), self.is_dark_effective());
             self.plugins[idx].pre_input_keys(ui, &mut ctx);
             self.apply_host_actions(ctx);
-        } else if let ViewMode::DynamicPlugin(idx) = self.mode
+        } else if !self.want_hide_window
+            && let ViewMode::DynamicPlugin(idx) = self.mode
             && !self.dynamic_items.is_empty()
         {
             if ui.take_key(Key::Down) {
@@ -1992,8 +2179,10 @@ impl App for RToolsApp {
         }
 
         // Adjust height & monitor placement cleanly without visual bounce
-        self.sync_main_window_height(ui);
-        self.apply_window_placement(ui);
+        if !self.want_hide_window {
+            self.sync_main_window_height(ui);
+            self.apply_window_placement(ui);
+        }
 
         let t = ui.theme();
         let mut detach_req: Option<usize> = None;
@@ -2032,12 +2221,18 @@ impl App for RToolsApp {
                                 .unframed()
                                 .w(input_w)
                                 .response();
-                            handle_input_drag(ui, &resp, &mut self.input_press_origin);
+                            if handle_input_drag(ui, &resp, &mut self.input_press_origin) {
+                                self.want_focus_input = true;
+                            }
 
-                            // CRITICAL uTools UX (Issue #2):
+                            // CRITICAL uTools UX:
                             // On the Home screen, the caret MUST ALWAYS remain inside the search box
-                            // even if the user clicks empty space, headers, scrollbars, or expand buttons!
-                            if ui.window_focused() && (self.want_focus_input || !resp.focused()) {
+                            // in ALL states (summon, window drag, clicking empty space, headers,
+                            // scrollbars, or buttons). Do NOT gate on `ui.window_focused()` because
+                            // the first frame after `show_window` runs before `WM_SETFOCUS` arrives.
+                            if !self.want_hide_window
+                                && (self.want_focus_input || !resp.focused())
+                            {
                                 ui.focus(&resp);
                                 self.want_focus_input = false;
                             }
@@ -2050,11 +2245,15 @@ impl App for RToolsApp {
                             }
 
                             // Remaining empty width of search bar is natively draggable
-                            ui.row()
+                            let (_, blank_resp) = ui
+                                .row()
                                 .w_fill()
                                 .h_fill()
                                 .drag_window()
-                                .children(|_| {});
+                                .children_with_response(|_| {});
+                            if blank_resp.pressed() || blank_resp.clicked() {
+                                self.want_focus_input = true;
+                            }
 
                             // Right-side RTools avatar button -> opens full uTools-style Settings page!
                             let (_, logo_resp) = ui
@@ -2106,8 +2305,15 @@ impl App for RToolsApp {
                                     .small()
                                     .w(input_w)
                                     .response();
-                                handle_input_drag(ui, &resp, &mut self.input_press_origin);
-                                if self.want_focus_input {
+                                if handle_input_drag(ui, &resp, &mut self.input_press_origin) {
+                                    self.want_focus_input = true;
+                                }
+                                // Plugins with `uses_sub_input` have no other text inputs in their
+                                // body; keep the caret locked inside the top search box across
+                                // window drags, list clicks, and summon transitions.
+                                if !self.want_hide_window
+                                    && (self.want_focus_input || !resp.focused())
+                                {
                                     ui.focus(&resp);
                                     self.want_focus_input = false;
                                 }
@@ -2127,7 +2333,7 @@ impl App for RToolsApp {
                                     .h_fill()
                                     .drag_window()
                                     .children_with_response(|_| {});
-                                if blank_resp.clicked() {
+                                if blank_resp.pressed() || blank_resp.clicked() {
                                     self.want_focus_input = true;
                                 }
                             } else {
@@ -2154,24 +2360,7 @@ impl App for RToolsApp {
                                 detach_req = Some(idx);
                             }
 
-                            let pin_btn = ui
-                                .button("")
-                                .icon(IconName::Pin)
-                                .icon_only()
-                                .small()
-                                .tooltip(if self.main_pinned { "取消置顶" } else { "窗口置顶" });
-                            let pin_resp = if self.main_pinned {
-                                pin_btn.primary().response()
-                            } else {
-                                pin_btn.ghost().response()
-                            };
-                            if pin_resp.hovered() {
-                                ui.set_cursor(CursorIcon::Pointer);
-                            }
-                            if pin_resp.clicked() {
-                                self.main_pinned = !self.main_pinned;
-                                ui.set_always_on_top(self.main_pinned);
-                            }
+                            self.render_main_pin_button(ui);
 
                             let close_resp = ui
                                 .button("")
@@ -2217,11 +2406,16 @@ impl App for RToolsApp {
                                 .small()
                                 .w_fill()
                                 .response();
-                            handle_input_drag(ui, &resp, &mut self.input_press_origin);
-                            if self.want_focus_input {
+                            if handle_input_drag(ui, &resp, &mut self.input_press_origin) {
+                                self.want_focus_input = true;
+                            }
+                            if !self.want_hide_window
+                                && (self.want_focus_input || !resp.focused())
+                            {
                                 ui.focus(&resp);
                                 self.want_focus_input = false;
                             }
+                            self.render_main_pin_button(ui);
                             let close_resp = ui
                                 .button("")
                                 .icon(IconName::Close)
@@ -2249,7 +2443,7 @@ impl App for RToolsApp {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
                             if back_resp.clicked() {
-                                self.mode = ViewMode::Home;
+                                self.leave_current_plugin();
                                 self.want_focus_input = true;
                                 return;
                             }
@@ -2257,6 +2451,7 @@ impl App for RToolsApp {
                             ui.image(&store_bmp).size(26, 26);
                             ui.text("RTools 插件应用市场").font_semibold();
                             ui.spacer();
+                            self.render_main_pin_button(ui);
                             let close_resp = ui
                                 .button("")
                                 .icon(IconName::Close)
@@ -2268,7 +2463,7 @@ impl App for RToolsApp {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
                             if close_resp.clicked() {
-                                self.mode = ViewMode::Home;
+                                self.leave_current_plugin();
                                 self.want_focus_input = true;
                             }
                         }
@@ -2285,13 +2480,14 @@ impl App for RToolsApp {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
                             if back_resp.clicked() {
-                                self.mode = ViewMode::Home;
+                                self.leave_current_plugin();
                                 self.want_focus_input = true;
                                 return;
                             }
                             ui.image(&self.logo_bitmap).size(24, 24);
                             ui.text("RTools 个人中心与偏好设置").font_semibold();
                             ui.spacer();
+                            self.render_main_pin_button(ui);
                             let close_resp = ui
                                 .button("")
                                 .icon(IconName::Close)
@@ -2304,7 +2500,7 @@ impl App for RToolsApp {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
                             if close_resp.clicked() {
-                                self.mode = ViewMode::Home;
+                                self.leave_current_plugin();
                                 self.want_focus_input = true;
                             }
                         }
@@ -2395,6 +2591,12 @@ impl App for RToolsApp {
         if let Some(idx) = detach_req {
             self.detach_builtin(idx, ui);
         }
+
+        // Flush any hide request triggered during this UI pass (Esc, launch app, blur,
+        // detach, plugin ctx.hide_window) immediately via cpui's ui.hide_window()!
+        if self.want_hide_window {
+            self.hide_main_in_ui(ui);
+        }
     }
 }
 
@@ -2409,17 +2611,18 @@ fn handle_input_drag(
     ui: &mut Ui<'_>,
     resp: &cpui::Response,
     press_origin: &mut Option<(f32, f32)>,
-) {
+) -> bool {
     if resp.pressed() {
         if let Some(pos) = ui.pointer() {
             match *press_origin {
                 None => *press_origin = Some(pos),
                 Some((ox, oy)) => {
-                    let dx = pos.0 - ox;
-                    let dy = pos.1 - oy;
-                    if dx * dx + dy * dy >= 16.0 {
+                    let dx = (pos.0 - ox).abs();
+                    let dy = (pos.1 - oy).abs();
+                    if dx > 4.0 || dy > 4.0 {
                         *press_origin = None;
                         ui.drag_window();
+                        return true;
                     }
                 }
             }
@@ -2427,6 +2630,7 @@ fn handle_input_drag(
     } else {
         *press_origin = None;
     }
+    false
 }
 
 fn estimate_input_width(text: &str, min_w: f32, max_w: f32) -> f32 {

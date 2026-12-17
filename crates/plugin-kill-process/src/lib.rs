@@ -323,8 +323,10 @@ impl BuiltinPlugin for KillProcessPlugin {
         if let Some((pid, tree, name)) = action_kill {
             self.kill_pid(pid, tree, &name, ctx);
         }
-        if let Some(p) = action_reveal {
-            let _ = win_util::reveal_in_explorer(&p);
+        if let Some(p) = action_reveal
+            && win_util::reveal_in_explorer(&p).is_ok()
+        {
+            ctx.hide_window();
         }
     }
 }
