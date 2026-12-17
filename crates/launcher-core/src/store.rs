@@ -45,6 +45,12 @@ pub struct RemotePluginEntry {
     pub icon: String,
     #[serde(default)]
     pub mode: String,
+    #[serde(default)]
+    pub min_rtools: String,
+    #[serde(default)]
+    pub panel_protocol: Option<u32>,
+    #[serde(default)]
+    pub permissions: Vec<String>,
     pub keywords: Vec<String>,
     #[serde(default)]
     pub matchers: Vec<String>,
@@ -109,6 +115,37 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 /// Returns `true` if `candidate` is strictly newer than `current`.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     compare_versions(candidate, current) == Ordering::Greater
+}
+
+/// Evaluates whether `current` satisfies a comma-separated SemVer constraint string
+/// such as `">=0.2.2"` or `">=0.2.2, <1.0.0"`. Empty range always returns `true`.
+pub fn satisfies_version_range(current: &str, range: &str) -> bool {
+    let trimmed = range.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (op, bound) = [">=", "<=", ">", "<", "="]
+            .into_iter()
+            .find_map(|op| part.strip_prefix(op).map(|b| (op, b.trim())))
+            .unwrap_or((">=", part));
+        let ord = compare_versions(current, bound);
+        let ok = match op {
+            ">=" => ord != Ordering::Less,
+            "<=" => ord != Ordering::Greater,
+            ">" => ord == Ordering::Greater,
+            "<" => ord == Ordering::Less,
+            _ => ord == Ordering::Equal,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 fn apply_mirror_prefix(url: &str, mirror_prefix: &str) -> String {
@@ -202,6 +239,26 @@ pub fn install_remote_plugin(
     entry: &RemotePluginEntry,
     mirror_prefix: &str,
 ) -> Result<InstalledDynamicPlugin, String> {
+    let host_ver = env!("CARGO_PKG_VERSION");
+    if let Some(proto) = entry.panel_protocol
+        && proto > crate::panel::PANEL_PROTOCOL_VERSION
+    {
+        return Err(format!(
+            "插件 {} 需要面板协议 v{}（当前主程序仅支持 v{}），请先升级 RTools",
+            entry.name,
+            proto,
+            crate::panel::PANEL_PROTOCOL_VERSION
+        ));
+    }
+    if !satisfies_version_range(host_ver, &entry.min_rtools) {
+        return Err(format!(
+            "插件 {} 需要 RTools {}（当前版本 v{}），请先升级主程序",
+            entry.name,
+            entry.min_rtools.trim(),
+            host_ver
+        ));
+    }
+
     let resp = http_get_with_fallback(&entry.download_url, mirror_prefix, 60, false)
         .map_err(|e| format!("下载插件 {} 失败: {e}", entry.name))?;
 
@@ -211,7 +268,20 @@ pub fn install_remote_plugin(
         .read_to_end(&mut bytes)
         .map_err(|e| format!("读取插件安装包失败: {e}"))?;
 
-    if bytes.len() < 2 || &bytes[0..2] != b"MZ" {
+    let is_wasm = entry
+        .download_url
+        .split('?')
+        .next()
+        .unwrap_or(&entry.download_url)
+        .to_ascii_lowercase()
+        .ends_with(".wasm")
+        || (bytes.len() >= 4 && bytes[0..4] == crate::wasm_plugin::WASM_MAGIC);
+
+    if is_wasm {
+        if bytes.len() < 4 || bytes[0..4] != crate::wasm_plugin::WASM_MAGIC {
+            return Err("下载到的文件不是有效的 WASM 插件模块（可能被代理拦截）".to_string());
+        }
+    } else if bytes.len() < 2 || &bytes[0..2] != b"MZ" {
         return Err("下载到的文件不是有效的 Windows 可执行程序（可能被防盗链或代理拦截）".to_string());
     }
 
@@ -230,7 +300,11 @@ pub fn install_remote_plugin(
     let plugin_dir = crate::plugins_dir().join(&entry.id);
     std::fs::create_dir_all(&plugin_dir).map_err(|e| format!("创建插件目录失败: {e}"))?;
 
-    let exe_name = format!("{}.exe", entry.id);
+    let exe_name = if is_wasm {
+        format!("{}.wasm", entry.id)
+    } else {
+        format!("{}.exe", entry.id)
+    };
     let exe_path = plugin_dir.join(&exe_name);
     let tmp_path = plugin_dir.join(format!("{exe_name}.tmp"));
     std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入插件临时文件失败: {e}"))?;
@@ -270,6 +344,9 @@ pub fn install_remote_plugin(
         badge: entry.badge.clone(),
         icon: saved_icon,
         mode: entry.mode.clone(),
+        min_rtools: entry.min_rtools.clone(),
+        panel_protocol: entry.panel_protocol,
+        permissions: entry.permissions.clone(),
         keywords: entry.keywords.clone(),
         matchers: entry.matchers.clone(),
         features: entry.features.clone(),
@@ -457,5 +534,15 @@ mod tests {
         assert!(is_newer_version("1.0.0-beta.1", "1.0.0"));
         assert!(!is_newer_version("1.2.0", "1.2.0"));
         assert!(!is_newer_version("1.2.1", "1.2.0"));
+    }
+
+    #[test]
+    fn version_range_compatibility_works() {
+        assert!(satisfies_version_range("0.2.2", ""));
+        assert!(satisfies_version_range("0.2.2", ">=0.2.2"));
+        assert!(satisfies_version_range("0.2.5", ">=0.2.2, <0.3.0"));
+        assert!(!satisfies_version_range("0.2.1", ">=0.2.2"));
+        assert!(!satisfies_version_range("0.3.0", ">=0.2.2, <0.3.0"));
+        assert!(satisfies_version_range("0.2.2", "=0.2.2"));
     }
 }

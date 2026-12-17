@@ -541,6 +541,7 @@ impl PanelUiState {
             PanelNode::Spacer => {
                 ui.spacer();
             }
+            PanelNode::Unknown => {}
         }
     }
 }

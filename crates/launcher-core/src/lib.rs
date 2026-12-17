@@ -6,6 +6,7 @@ pub mod panel;
 pub mod plugin;
 pub mod settings;
 pub mod store;
+pub mod wasm_plugin;
 pub mod win_util;
 
 use std::path::PathBuf;

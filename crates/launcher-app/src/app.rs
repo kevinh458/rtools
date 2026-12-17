@@ -489,6 +489,10 @@ impl RToolsApp {
         let Some(dp) = self.dynamic_plugins.get(idx).cloned() else {
             return;
         };
+        if let Some(reason) = dp.manifest.incompatibility_reason(env!("CARGO_PKG_VERSION")) {
+            self.show_toast(reason);
+            return;
+        }
         let pid = dp.manifest.id.clone();
         self.app_index.record_launch(&format!("dyn:{pid}"));
 
@@ -516,6 +520,7 @@ impl RToolsApp {
                 &dp.manifest.name,
                 &dp.exe_path,
                 &dp.dir,
+                &dp.manifest.permissions,
                 initial_query,
                 dark_mode,
                 self.panel_waker.clone(),

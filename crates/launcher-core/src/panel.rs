@@ -249,6 +249,9 @@ pub enum PanelNode {
         vertical: bool,
     },
     Spacer,
+    /// Forward-compatibility fallback: gracefully ignore node types introduced by newer SDKs.
+    #[serde(other)]
+    Unknown,
 }
 
 fn default_true() -> bool {
@@ -304,6 +307,8 @@ pub enum PanelToHostMsg {
         #[serde(flatten)]
         effect: PanelEffect,
     },
+    #[serde(other)]
+    Unknown,
 }
 
 // ---------------------------------------------------------------------------
@@ -345,19 +350,31 @@ pub enum HostToPanelMsg {
         dark_mode: bool,
     },
     Exit,
+    #[serde(other)]
+    Unknown,
 }
 
 // ---------------------------------------------------------------------------
 // Persistent Panel Plugin Session (runs child process with async reader thread)
 // ---------------------------------------------------------------------------
 
+enum PanelBackend {
+    Native {
+        child: Option<Child>,
+        stdin: Option<ChildStdin>,
+        rx: Receiver<PanelToHostMsg>,
+        reader_thread: Option<JoinHandle<()>>,
+    },
+    Wasm {
+        runtime: crate::wasm_plugin::WasmPanelRuntime,
+        pending_effects: Vec<PanelEffect>,
+    },
+}
+
 pub struct PanelSession {
     pub plugin_id: String,
     pub plugin_name: String,
-    child: Option<Child>,
-    stdin: Option<ChildStdin>,
-    rx: Receiver<PanelToHostMsg>,
-    reader_thread: Option<JoinHandle<()>>,
+    backend: PanelBackend,
     pub view: Option<PanelView>,
     pub exited: bool,
     pub last_error: Option<String>,
@@ -369,10 +386,37 @@ impl PanelSession {
         plugin_name: &str,
         exe_path: &Path,
         dir: &Path,
+        permissions: &[String],
         initial_query: &str,
         dark_mode: bool,
         waker: Option<Waker>,
     ) -> Result<Self, String> {
+        let is_wasm = exe_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"));
+
+        if is_wasm {
+            let runtime =
+                crate::wasm_plugin::WasmPanelRuntime::from_file(exe_path, plugin_id, permissions)?;
+            let mut session = Self {
+                plugin_id: plugin_id.to_string(),
+                plugin_name: plugin_name.to_string(),
+                backend: PanelBackend::Wasm {
+                    runtime,
+                    pending_effects: Vec::new(),
+                },
+                view: None,
+                exited: false,
+                last_error: None,
+            };
+            session.send(&HostToPanelMsg::Enter {
+                query: initial_query.to_string(),
+                dark_mode,
+            });
+            return Ok(session);
+        }
+
         let local_data_dir = crate::db::plugin_local_data_dir(plugin_id)
             .to_string_lossy()
             .into_owned();
@@ -435,10 +479,12 @@ impl PanelSession {
         let mut session = Self {
             plugin_id: plugin_id.to_string(),
             plugin_name: plugin_name.to_string(),
-            child: Some(child),
-            stdin: Some(stdin),
-            rx,
-            reader_thread,
+            backend: PanelBackend::Native {
+                child: Some(child),
+                stdin: Some(stdin),
+                rx,
+                reader_thread,
+            },
             view: None,
             exited: false,
             last_error: None,
@@ -455,12 +501,37 @@ impl PanelSession {
         if self.exited {
             return;
         }
-        if let Some(ref mut stdin) = self.stdin
-            && let Ok(json) = serde_json::to_string(msg)
-        {
-            if writeln!(stdin, "{json}").is_err() || stdin.flush().is_err() {
-                self.exited = true;
+        match &mut self.backend {
+            PanelBackend::Native { stdin, .. } => {
+                if let Some(stdin) = stdin
+                    && let Ok(json) = serde_json::to_string(msg)
+                    && (writeln!(stdin, "{json}").is_err() || stdin.flush().is_err())
+                {
+                    self.exited = true;
+                }
             }
+            PanelBackend::Wasm {
+                runtime,
+                pending_effects,
+            } => match runtime.dispatch(msg) {
+                Ok(msgs) => {
+                    for m in msgs {
+                        match m {
+                            PanelToHostMsg::Render { view } => {
+                                self.view = Some(view);
+                            }
+                            PanelToHostMsg::Effect { effect } => {
+                                pending_effects.push(effect);
+                            }
+                            PanelToHostMsg::Unknown => {}
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.last_error = Some(e);
+                    self.exited = true;
+                }
+            },
         }
     }
 
@@ -468,26 +539,38 @@ impl PanelSession {
     /// snapshot and returning all host effects in arrival order.
     pub fn poll(&mut self) -> Vec<PanelEffect> {
         let mut effects = Vec::new();
-        while let Ok(msg) = self.rx.try_recv() {
-            match msg {
-                PanelToHostMsg::Render { view } => {
-                    self.view = Some(view);
+        match &mut self.backend {
+            PanelBackend::Native { child, rx, .. } => {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        PanelToHostMsg::Render { view } => {
+                            self.view = Some(view);
+                        }
+                        PanelToHostMsg::Effect { effect } => {
+                            effects.push(effect);
+                        }
+                        PanelToHostMsg::Unknown => {}
+                    }
                 }
-                PanelToHostMsg::Effect { effect } => {
-                    effects.push(effect);
+                if !self.exited
+                    && let Some(child) = child
+                    && let Ok(Some(status)) = child.try_wait()
+                {
+                    self.exited = true;
+                    if !status.success() && self.view.is_none() {
+                        self.last_error = Some(format!(
+                            "插件 {} 意外退出 ({status})",
+                            self.plugin_name
+                        ));
+                    }
                 }
             }
-        }
-        if !self.exited
-            && let Some(ref mut child) = self.child
-            && let Ok(Some(status)) = child.try_wait()
-        {
-            self.exited = true;
-            if !status.success() && self.view.is_none() {
-                self.last_error = Some(format!(
-                    "插件 {} 意外退出 ({status})",
-                    self.plugin_name
-                ));
+            PanelBackend::Wasm {
+                pending_effects, ..
+            } => {
+                if !pending_effects.is_empty() {
+                    effects.append(pending_effects);
+                }
             }
         }
         effects
@@ -499,26 +582,34 @@ impl PanelSession {
         if !self.exited {
             self.send(&HostToPanelMsg::Exit);
         }
-        self.stdin.take(); // Close stdin -> EOF
         self.exited = true;
-        if let Some(mut child) = self.child.take() {
-            let deadline = Instant::now() + Duration::from_millis(260);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(12));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
+        if let PanelBackend::Native {
+            child,
+            stdin,
+            reader_thread,
+            ..
+        } = &mut self.backend
+        {
+            stdin.take(); // Close stdin -> EOF
+            if let Some(mut child) = child.take() {
+                let deadline = Instant::now() + Duration::from_millis(260);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(12));
+                        }
+                        _ => {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
                     }
                 }
             }
-        }
-        if let Some(t) = self.reader_thread.take() {
-            let _ = t.join();
+            if let Some(t) = reader_thread.take() {
+                let _ = t.join();
+            }
         }
     }
 }
@@ -588,5 +679,37 @@ mod tests {
         let ev_json = serde_json::to_string(&ev).unwrap();
         let ev_dec: HostToPanelMsg = serde_json::from_str(&ev_json).unwrap();
         assert!(matches!(ev_dec, HostToPanelMsg::Action { .. }));
+    }
+
+    #[test]
+    fn forward_compat_ignores_unknown_panel_nodes_and_messages() {
+        let future_json = r#"{
+            "type": "render",
+            "view": {
+                "root": {
+                    "type": "column",
+                    "children": [
+                        { "type": "future_chart_widget", "series": [1, 2, 3] },
+                        { "type": "text", "text": "still renders" }
+                    ]
+                }
+            }
+        }"#;
+        let decoded: PanelToHostMsg = serde_json::from_str(future_json).unwrap();
+        match decoded {
+            PanelToHostMsg::Render { view } => match view.root {
+                PanelNode::Column { children, .. } => {
+                    assert_eq!(children.len(), 2);
+                    assert!(matches!(children[0], PanelNode::Unknown));
+                    assert!(matches!(children[1], PanelNode::Text { .. }));
+                }
+                other => panic!("unexpected root: {other:?}"),
+            },
+            other => panic!("unexpected msg: {other:?}"),
+        }
+
+        let future_msg: PanelToHostMsg =
+            serde_json::from_str(r#"{"type":"future_notification","body":"hi"}"#).unwrap();
+        assert!(matches!(future_msg, PanelToHostMsg::Unknown));
     }
 }

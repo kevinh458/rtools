@@ -264,6 +264,15 @@ pub struct DynamicPluginManifest {
     /// host-rendered declarative UI), or `"window"` (standalone CPUI GUI process).
     #[serde(default)]
     pub mode: String,
+    /// Optional minimum/range RTools host version requirement (e.g. `">=0.2.2"` or `">=0.2.2, <1.0.0"`).
+    #[serde(default)]
+    pub min_rtools: String,
+    /// Optional panel protocol version required by a `mode: "panel"` plugin.
+    #[serde(default)]
+    pub panel_protocol: Option<u32>,
+    /// Declared capability permissions (e.g. `["db"]` for WASM sandbox plugins).
+    #[serde(default)]
+    pub permissions: Vec<String>,
     #[serde(default)]
     pub keywords: Vec<String>,
     #[serde(default)]
@@ -282,6 +291,44 @@ impl DynamicPluginManifest {
     /// Returns `true` if this plugin runs as a lightweight persistent host-rendered panel.
     pub fn is_panel_mode(&self) -> bool {
         self.mode.trim().eq_ignore_ascii_case("panel")
+    }
+
+    /// Returns `true` if this plugin entry is a sandboxed `.wasm` module.
+    pub fn is_wasm(&self) -> bool {
+        self.entry.trim().to_ascii_lowercase().ends_with(".wasm")
+    }
+
+    /// Checks whether the current RTools host version satisfies `min_rtools` and `panel_protocol`.
+    pub fn is_host_compatible(&self, host_version: &str) -> bool {
+        if let Some(proto) = self.panel_protocol
+            && proto > crate::panel::PANEL_PROTOCOL_VERSION
+        {
+            return false;
+        }
+        crate::store::satisfies_version_range(host_version, &self.min_rtools)
+    }
+
+    /// Human-readable compatibility error when `is_host_compatible` returns `false`.
+    pub fn incompatibility_reason(&self, host_version: &str) -> Option<String> {
+        if let Some(proto) = self.panel_protocol
+            && proto > crate::panel::PANEL_PROTOCOL_VERSION
+        {
+            return Some(format!(
+                "插件 {} 需要面板协议 v{}（当前主程序仅支持 v{}），请升级 RTools",
+                self.name,
+                proto,
+                crate::panel::PANEL_PROTOCOL_VERSION
+            ));
+        }
+        if !crate::store::satisfies_version_range(host_version, &self.min_rtools) {
+            return Some(format!(
+                "插件 {} 需要 RTools {}（当前版本 v{}），请先升级主程序",
+                self.name,
+                self.min_rtools.trim(),
+                host_version
+            ));
+        }
+        None
     }
 
     /// Resolves declared content matchers for clipboard/input smart detection.
@@ -437,29 +484,39 @@ impl InstalledDynamicPlugin {
     }
 
     fn call(&self, req: &DynamicRequest<'_>) -> Result<DynamicResponse, String> {
-        let mut child = Command::new(&self.exe_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("启动插件 {} 失败: {e}", self.manifest.name))?;
-
         let line = serde_json::to_string(req).map_err(|e| e.to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = writeln!(stdin, "{line}");
-        }
+        let out_line = if self.manifest.is_wasm() {
+            crate::wasm_plugin::run_wasm_list_call(
+                &self.exe_path,
+                &self.manifest.id,
+                &self.manifest.permissions,
+                &line,
+            )?
+        } else {
+            let mut child = Command::new(&self.exe_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("启动插件 {} 失败: {e}", self.manifest.name))?;
 
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "无法读取插件输出".to_string())?;
-        let mut reader = BufReader::new(stdout);
-        let mut out_line = String::new();
-        reader
-            .read_line(&mut out_line)
-            .map_err(|e| format!("读取插件响应失败: {e}"))?;
-        let _ = child.wait();
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = writeln!(stdin, "{line}");
+            }
+
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| "无法读取插件输出".to_string())?;
+            let mut reader = BufReader::new(stdout);
+            let mut buf = String::new();
+            reader
+                .read_line(&mut buf)
+                .map_err(|e| format!("读取插件响应失败: {e}"))?;
+            let _ = child.wait();
+            buf
+        };
 
         let resp = serde_json::from_str::<DynamicResponse>(out_line.trim())
             .map_err(|e| format!("解析插件响应 JSON 失败: {e}"))?;
