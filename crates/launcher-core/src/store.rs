@@ -316,6 +316,16 @@ pub fn install_remote_plugin(
         format!("替换插件二进制失败: {e}")
     })?;
 
+    // Clean up stale binary from the opposite format when migrating `.exe` <-> `.wasm`.
+    let legacy_path = if is_wasm {
+        plugin_dir.join(format!("{}.exe", entry.id))
+    } else {
+        plugin_dir.join(format!("{}.wasm", entry.id))
+    };
+    if legacy_path.exists() {
+        let _ = std::fs::remove_file(&legacy_path);
+    }
+
     let mut saved_icon = entry.icon.clone();
     if entry.icon.starts_with("http://") || entry.icon.starts_with("https://") {
         if let Ok(icon_resp) = http_get_with_fallback(&entry.icon, mirror_prefix, 15, false) {

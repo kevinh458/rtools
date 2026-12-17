@@ -274,6 +274,10 @@ pub struct PanelView {
     /// (e.g. `"Up"`, `"Down"`, `"PageUp"`, `"PageDown"`, `"Enter"`, `"Ctrl+Enter"`, `"Tab"`).
     #[serde(default)]
     pub capture_keys: Vec<String>,
+    /// Optional periodic refresh interval in milliseconds for WASM panel plugins
+    /// (drives `HostToPanelMsg::Tick` on the background WASM worker thread).
+    #[serde(default)]
+    pub refresh_ms: Option<u64>,
     pub root: PanelNode,
 }
 
@@ -349,6 +353,7 @@ pub enum HostToPanelMsg {
     ThemeChange {
         dark_mode: bool,
     },
+    Tick,
     Exit,
     #[serde(other)]
     Unknown,
@@ -366,9 +371,16 @@ enum PanelBackend {
         reader_thread: Option<JoinHandle<()>>,
     },
     Wasm {
-        runtime: crate::wasm_plugin::WasmPanelRuntime,
-        pending_effects: Vec<PanelEffect>,
+        tx: Option<Sender<HostToPanelMsg>>,
+        rx: Receiver<WasmWorkerMsg>,
+        worker_thread: Option<JoinHandle<()>>,
     },
+}
+
+enum WasmWorkerMsg {
+    HostMsg(PanelToHostMsg),
+    Error(String),
+    Exited,
 }
 
 pub struct PanelSession {
@@ -397,24 +409,108 @@ impl PanelSession {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"));
 
         if is_wasm {
-            let runtime =
+            // Instantiate eagerly so invalid / unauthorized WASM modules fail fast with a toast.
+            let mut runtime =
                 crate::wasm_plugin::WasmPanelRuntime::from_file(exe_path, plugin_id, permissions)?;
-            let mut session = Self {
+
+            // Dispatch initial Enter synchronously so first-frame view is ready immediately
+            // (typically ~0.3-5ms) and also works identically in headless tests without polling loops.
+            let initial_msgs = runtime.dispatch(&HostToPanelMsg::Enter {
+                query: initial_query.to_string(),
+                dark_mode,
+            })?;
+
+            let mut initial_view: Option<PanelView> = None;
+            let mut initial_refresh_ms: Option<u64> = None;
+            let mut initial_effects = Vec::new();
+            for m in initial_msgs {
+                match m {
+                    PanelToHostMsg::Render { view } => {
+                        initial_refresh_ms = view.refresh_ms;
+                        initial_view = Some(view);
+                    }
+                    PanelToHostMsg::Effect { effect } => {
+                        initial_effects.push(effect);
+                    }
+                    PanelToHostMsg::Unknown => {}
+                }
+            }
+
+            let (req_tx, req_rx) = mpsc::channel::<HostToPanelMsg>();
+            let (resp_tx, resp_rx) = mpsc::channel::<WasmWorkerMsg>();
+            for eff in initial_effects {
+                let _ = resp_tx.send(WasmWorkerMsg::HostMsg(PanelToHostMsg::Effect {
+                    effect: eff,
+                }));
+            }
+
+            let worker_waker = waker.clone();
+            let worker_thread = thread::Builder::new()
+                .name(format!("rtools-wasm-{plugin_id}"))
+                .spawn(move || {
+                    let mut refresh_ms = initial_refresh_ms;
+                    loop {
+                        let next_msg = match refresh_ms.filter(|&ms| ms >= 100) {
+                            Some(ms) => match req_rx.recv_timeout(Duration::from_millis(ms)) {
+                                Ok(m) => m,
+                                Err(mpsc::RecvTimeoutError::Timeout) => HostToPanelMsg::Tick,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            },
+                            None => match req_rx.recv() {
+                                Ok(m) => m,
+                                Err(_) => break,
+                            },
+                        };
+
+                        let is_exit = matches!(next_msg, HostToPanelMsg::Exit);
+                        match runtime.dispatch(&next_msg) {
+                            Ok(msgs) => {
+                                let mut had_any = false;
+                                for m in msgs {
+                                    if let PanelToHostMsg::Render { ref view } = m {
+                                        refresh_ms = view.refresh_ms;
+                                    }
+                                    if resp_tx.send(WasmWorkerMsg::HostMsg(m)).is_err() {
+                                        return;
+                                    }
+                                    had_any = true;
+                                }
+                                if had_any && let Some(ref w) = worker_waker {
+                                    w.wake();
+                                }
+                            }
+                            Err(e) => {
+                                let _ = resp_tx.send(WasmWorkerMsg::Error(e));
+                                if let Some(ref w) = worker_waker {
+                                    w.wake();
+                                }
+                                break;
+                            }
+                        }
+
+                        if is_exit {
+                            break;
+                        }
+                    }
+                    let _ = resp_tx.send(WasmWorkerMsg::Exited);
+                    if let Some(ref w) = worker_waker {
+                        w.wake();
+                    }
+                })
+                .ok();
+
+            return Ok(Self {
                 plugin_id: plugin_id.to_string(),
                 plugin_name: plugin_name.to_string(),
                 backend: PanelBackend::Wasm {
-                    runtime,
-                    pending_effects: Vec::new(),
+                    tx: Some(req_tx),
+                    rx: resp_rx,
+                    worker_thread,
                 },
-                view: None,
+                view: initial_view,
                 exited: false,
                 last_error: None,
-            };
-            session.send(&HostToPanelMsg::Enter {
-                query: initial_query.to_string(),
-                dark_mode,
             });
-            return Ok(session);
         }
 
         let local_data_dir = crate::db::plugin_local_data_dir(plugin_id)
@@ -510,28 +606,13 @@ impl PanelSession {
                     self.exited = true;
                 }
             }
-            PanelBackend::Wasm {
-                runtime,
-                pending_effects,
-            } => match runtime.dispatch(msg) {
-                Ok(msgs) => {
-                    for m in msgs {
-                        match m {
-                            PanelToHostMsg::Render { view } => {
-                                self.view = Some(view);
-                            }
-                            PanelToHostMsg::Effect { effect } => {
-                                pending_effects.push(effect);
-                            }
-                            PanelToHostMsg::Unknown => {}
-                        }
-                    }
-                }
-                Err(e) => {
-                    self.last_error = Some(e);
+            PanelBackend::Wasm { tx, .. } => {
+                if let Some(tx) = tx
+                    && tx.send(msg.clone()).is_err()
+                {
                     self.exited = true;
                 }
-            },
+            }
         }
     }
 
@@ -565,11 +646,24 @@ impl PanelSession {
                     }
                 }
             }
-            PanelBackend::Wasm {
-                pending_effects, ..
-            } => {
-                if !pending_effects.is_empty() {
-                    effects.append(pending_effects);
+            PanelBackend::Wasm { rx, .. } => {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        WasmWorkerMsg::HostMsg(PanelToHostMsg::Render { view }) => {
+                            self.view = Some(view);
+                        }
+                        WasmWorkerMsg::HostMsg(PanelToHostMsg::Effect { effect }) => {
+                            effects.push(effect);
+                        }
+                        WasmWorkerMsg::HostMsg(PanelToHostMsg::Unknown) => {}
+                        WasmWorkerMsg::Error(e) => {
+                            self.last_error = Some(e);
+                            self.exited = true;
+                        }
+                        WasmWorkerMsg::Exited => {
+                            self.exited = true;
+                        }
+                    }
                 }
             }
         }
@@ -583,32 +677,43 @@ impl PanelSession {
             self.send(&HostToPanelMsg::Exit);
         }
         self.exited = true;
-        if let PanelBackend::Native {
-            child,
-            stdin,
-            reader_thread,
-            ..
-        } = &mut self.backend
-        {
-            stdin.take(); // Close stdin -> EOF
-            if let Some(mut child) = child.take() {
-                let deadline = Instant::now() + Duration::from_millis(260);
-                loop {
-                    match child.try_wait() {
-                        Ok(Some(_)) => break,
-                        Ok(None) if Instant::now() < deadline => {
-                            thread::sleep(Duration::from_millis(12));
-                        }
-                        _ => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break;
+        match &mut self.backend {
+            PanelBackend::Native {
+                child,
+                stdin,
+                reader_thread,
+                ..
+            } => {
+                stdin.take(); // Close stdin -> EOF
+                if let Some(mut child) = child.take() {
+                    let deadline = Instant::now() + Duration::from_millis(260);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if Instant::now() < deadline => {
+                                thread::sleep(Duration::from_millis(12));
+                            }
+                            _ => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
                         }
                     }
                 }
+                if let Some(t) = reader_thread.take() {
+                    let _ = t.join();
+                }
             }
-            if let Some(t) = reader_thread.take() {
-                let _ = t.join();
+            PanelBackend::Wasm {
+                tx,
+                worker_thread,
+                ..
+            } => {
+                tx.take();
+                if let Some(t) = worker_thread.take() {
+                    let _ = t.join();
+                }
             }
         }
     }
@@ -631,6 +736,7 @@ mod tests {
             sub_input_placeholder: "搜索进程...".into(),
             preferred_height: Some(580.0),
             capture_keys: vec!["Up".into(), "Down".into(), "Enter".into()],
+            refresh_ms: None,
             root: PanelNode::Column {
                 style: NodeStyle {
                     fill: true,

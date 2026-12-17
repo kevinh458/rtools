@@ -11,6 +11,7 @@ pinyin.workspace = true
 notify.workspace = true
 ureq.workspace = true
 sha2.workspace = true
+sysinfo.workspace = true
 wasmi.workspace = true
 chrono.workspace = true
 windows-sys.workspace = true

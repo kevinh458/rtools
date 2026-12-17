@@ -20,9 +20,13 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use wasmi::{
     Caller, Config, Engine, Instance, Linker, Memory, Module, Store, StoreLimits,
     StoreLimitsBuilder, TypedFunc,
@@ -30,6 +34,7 @@ use wasmi::{
 
 use crate::db::PluginDb;
 use crate::panel::{HostToPanelMsg, PanelToHostMsg};
+use crate::win_util::{self, CREATE_NO_WINDOW};
 
 /// WASM binary magic header (`\0asm`).
 pub const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6D];
@@ -46,13 +51,14 @@ pub const MAX_WASM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum key/value payload size for sandboxed `db_set` calls (1 MiB).
 const MAX_DB_VALUE_BYTES: usize = 1024 * 1024;
 
-/// Per-call instruction fuel cap (prevents runaway loops while allowing heavy JSON/text work).
-pub const FUEL_PER_CALL: u64 = 20_000_000;
+/// Per-call instruction fuel cap (prevents runaway loops while allowing heavy JSON/list work).
+pub const FUEL_PER_CALL: u64 = 200_000_000;
 
 struct WasmHostState {
     plugin_id: String,
     limits: StoreLimits,
     rng_state: u64,
+    sys: Option<System>,
 }
 
 impl WasmHostState {
@@ -79,6 +85,7 @@ impl WasmHostState {
             plugin_id: plugin_id.to_string(),
             limits,
             rng_state: seed | 1,
+            sys: None,
         }
     }
 
@@ -147,12 +154,20 @@ impl WasmPluginInstance {
             .set_fuel(FUEL_PER_CALL)
             .map_err(|e| format!("设置 WASM 燃料预算失败: {e}"))?;
 
-        let allow_db = permissions
-            .iter()
-            .any(|p| p.trim().eq_ignore_ascii_case("db"));
+        let has_perm = |name: &str| {
+            permissions
+                .iter()
+                .any(|p| p.trim().eq_ignore_ascii_case(name))
+        };
 
         let mut linker = Linker::<WasmHostState>::new(&engine);
-        register_host_functions(&mut linker, allow_db)?;
+        register_host_functions(
+            &mut linker,
+            has_perm("db"),
+            has_perm("exec"),
+            has_perm("fs"),
+            has_perm("process"),
+        )?;
 
         let instance: Instance = linker
             .instantiate_and_start(&mut store, &module)
@@ -256,9 +271,107 @@ impl WasmPluginInstance {
     }
 }
 
+#[derive(Deserialize)]
+struct ExecRequest {
+    program: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    detached: bool,
+}
+
+#[derive(Serialize)]
+struct ExecResponse {
+    ok: bool,
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+#[derive(Deserialize)]
+struct ElevatedWriteRequest {
+    path: String,
+    content: String,
+    #[serde(default)]
+    flush_dns: bool,
+}
+
+#[derive(Serialize)]
+struct FsReadResponse {
+    ok: bool,
+    content: String,
+    error: String,
+}
+
+#[derive(Serialize)]
+struct SimpleResultResponse {
+    ok: bool,
+    error: String,
+}
+
+#[derive(Serialize)]
+struct ProcessRowDto {
+    pid: u32,
+    name: String,
+    memory_mb: f64,
+    cpu_percent: f32,
+    exe_path: String,
+}
+
+#[derive(Serialize)]
+struct ProcessSnapshotDto {
+    total_mem_gb: f64,
+    rows: Vec<ProcessRowDto>,
+}
+
+fn read_guest_string(
+    caller: &Caller<'_, WasmHostState>,
+    ptr: u32,
+    len: u32,
+    max_len: usize,
+) -> Option<String> {
+    if len == 0 || (len as usize) > max_len {
+        return None;
+    }
+    let mem = caller.get_export("memory").and_then(|e| e.into_memory())?;
+    let mut buf = vec![0u8; len as usize];
+    mem.read(caller, ptr as usize, &mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+fn write_guest_json<T: Serialize>(caller: &mut Caller<'_, WasmHostState>, value: &T) -> u64 {
+    let Ok(json) = serde_json::to_string(value) else {
+        return 0;
+    };
+    let bytes = json.as_bytes();
+    let Ok(out_len) = u32::try_from(bytes.len()) else {
+        return 0;
+    };
+    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
+        return 0;
+    };
+    let Some(alloc) = caller
+        .get_export("rtools_alloc")
+        .and_then(|e| e.into_func())
+        .and_then(|f| f.typed::<u32, u32>(&*caller).ok())
+    else {
+        return 0;
+    };
+    let Ok(out_ptr) = alloc.call(&mut *caller, out_len) else {
+        return 0;
+    };
+    if mem.write(&mut *caller, out_ptr as usize, bytes).is_err() {
+        return 0;
+    }
+    ((out_ptr as u64) << 32) | (out_len as u64)
+}
+
 fn register_host_functions(
     linker: &mut Linker<WasmHostState>,
     allow_db: bool,
+    allow_exec: bool,
+    allow_fs: bool,
+    allow_process: bool,
 ) -> Result<(), String> {
     linker
         .func_wrap("rtools", "now_millis", |_caller: Caller<'_, WasmHostState>| -> u64 {
@@ -401,6 +514,191 @@ fn register_host_functions(
                 },
             )
             .map_err(|e| format!("注册 rtools.db_remove 失败: {e}"))?;
+    }
+
+    if allow_exec {
+        linker
+            .func_wrap(
+                "rtools",
+                "exec",
+                |mut caller: Caller<'_, WasmHostState>, req_ptr: u32, req_len: u32| -> u64 {
+                    let Some(req_str) = read_guest_string(&caller, req_ptr, req_len, 256 * 1024)
+                    else {
+                        return write_guest_json(
+                            &mut caller,
+                            &ExecResponse {
+                                ok: false,
+                                code: -1,
+                                stdout: String::new(),
+                                stderr: "无效的 exec 请求".into(),
+                            },
+                        );
+                    };
+                    let Ok(req) = serde_json::from_str::<ExecRequest>(&req_str) else {
+                        return write_guest_json(
+                            &mut caller,
+                            &ExecResponse {
+                                ok: false,
+                                code: -1,
+                                stdout: String::new(),
+                                stderr: "解析 exec JSON 失败".into(),
+                            },
+                        );
+                    };
+                    let mut cmd = Command::new(&req.program);
+                    cmd.args(&req.args).creation_flags(CREATE_NO_WINDOW);
+                    let resp = if req.detached {
+                        match cmd.spawn() {
+                            Ok(_) => ExecResponse {
+                                ok: true,
+                                code: 0,
+                                stdout: String::new(),
+                                stderr: String::new(),
+                            },
+                            Err(e) => ExecResponse {
+                                ok: false,
+                                code: -1,
+                                stdout: String::new(),
+                                stderr: format!("{e}"),
+                            },
+                        }
+                    } else {
+                        match cmd.output() {
+                            Ok(out) => ExecResponse {
+                                ok: out.status.success(),
+                                code: out.status.code().unwrap_or(-1),
+                                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+                                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                            },
+                            Err(e) => ExecResponse {
+                                ok: false,
+                                code: -1,
+                                stdout: String::new(),
+                                stderr: format!("{e}"),
+                            },
+                        }
+                    };
+                    write_guest_json(&mut caller, &resp)
+                },
+            )
+            .map_err(|e| format!("注册 rtools.exec 失败: {e}"))?;
+    }
+
+    if allow_fs {
+        linker
+            .func_wrap(
+                "rtools",
+                "fs_read_text",
+                |mut caller: Caller<'_, WasmHostState>, path_ptr: u32, path_len: u32| -> u64 {
+                    let Some(path) = read_guest_string(&caller, path_ptr, path_len, 4096) else {
+                        return write_guest_json(
+                            &mut caller,
+                            &FsReadResponse {
+                                ok: false,
+                                content: String::new(),
+                                error: "无效的文件路径".into(),
+                            },
+                        );
+                    };
+                    let resp = match std::fs::read_to_string(&path) {
+                        Ok(content) => FsReadResponse {
+                            ok: true,
+                            content,
+                            error: String::new(),
+                        },
+                        Err(e) => FsReadResponse {
+                            ok: false,
+                            content: String::new(),
+                            error: format!("{e}"),
+                        },
+                    };
+                    write_guest_json(&mut caller, &resp)
+                },
+            )
+            .map_err(|e| format!("注册 rtools.fs_read_text 失败: {e}"))?;
+
+        linker
+            .func_wrap(
+                "rtools",
+                "fs_write_elevated",
+                |mut caller: Caller<'_, WasmHostState>, req_ptr: u32, req_len: u32| -> u64 {
+                    let Some(req_str) =
+                        read_guest_string(&caller, req_ptr, req_len, MAX_WASM_RESPONSE_BYTES)
+                    else {
+                        return write_guest_json(
+                            &mut caller,
+                            &SimpleResultResponse {
+                                ok: false,
+                                error: "无效的提权写入请求".into(),
+                            },
+                        );
+                    };
+                    let Ok(req) = serde_json::from_str::<ElevatedWriteRequest>(&req_str) else {
+                        return write_guest_json(
+                            &mut caller,
+                            &SimpleResultResponse {
+                                ok: false,
+                                error: "解析提权写入 JSON 失败".into(),
+                            },
+                        );
+                    };
+                    let res = win_util::write_file_elevated(&req.path, &req.content).map(|()| {
+                        if req.flush_dns {
+                            let _ = win_util::flush_dns();
+                        }
+                    });
+                    let resp = match res {
+                        Ok(()) => SimpleResultResponse {
+                            ok: true,
+                            error: String::new(),
+                        },
+                        Err(e) => SimpleResultResponse {
+                            ok: false,
+                            error: e,
+                        },
+                    };
+                    write_guest_json(&mut caller, &resp)
+                },
+            )
+            .map_err(|e| format!("注册 rtools.fs_write_elevated 失败: {e}"))?;
+    }
+
+    if allow_process {
+        linker
+            .func_wrap(
+                "rtools",
+                "list_processes",
+                |mut caller: Caller<'_, WasmHostState>| -> u64 {
+                    let sys = caller.data_mut().sys.get_or_insert_with(System::new);
+                    sys.refresh_processes_specifics(
+                        ProcessesToUpdate::All,
+                        true,
+                        ProcessRefreshKind::everything(),
+                    );
+                    let mut rows = Vec::with_capacity(sys.processes().len());
+                    let mut mem_sum = 0u64;
+                    for (pid, proc_) in sys.processes() {
+                        let mem = proc_.memory();
+                        mem_sum += mem;
+                        rows.push(ProcessRowDto {
+                            pid: pid.as_u32(),
+                            name: proc_.name().to_string_lossy().into_owned(),
+                            memory_mb: mem as f64 / (1024.0 * 1024.0),
+                            cpu_percent: proc_.cpu_usage(),
+                            exe_path: proc_
+                                .exe()
+                                .map(|p| p.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        });
+                    }
+                    let snap = ProcessSnapshotDto {
+                        total_mem_gb: mem_sum as f64 / (1024.0 * 1024.0 * 1024.0),
+                        rows,
+                    };
+                    write_guest_json(&mut caller, &snap)
+                },
+            )
+            .map_err(|e| format!("注册 rtools.list_processes 失败: {e}"))?;
     }
 
     Ok(())
@@ -600,9 +898,18 @@ mod tests {
             id: "copy_output".into(),
             value: None,
         });
+        // Poll async WASM worker thread until copy_output effect arrives
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut effects = Vec::new();
+        while std::time::Instant::now() < deadline {
+            effects.extend(sess.poll());
+            if effects.iter().any(|e| e.copy_text.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         let dispatch_elapsed = t1.elapsed();
 
-        let effects = sess.poll();
         let copied = effects
             .iter()
             .find_map(|e| e.copy_text.as_deref())
@@ -619,5 +926,97 @@ mod tests {
             "[wasm-demo e2e] spawn+enter: {:?}, 3x dispatch: {:?}",
             spawn_elapsed, dispatch_elapsed
         );
+    }
+
+    #[test]
+    fn e2e_migrated_wasm_plugins_work() {
+        let plugins_root =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rtools-plugins/plugins");
+        if !plugins_root.exists() {
+            return;
+        }
+
+        // 1. demo-uuid-gen (stateless list mode, zero permissions)
+        let uuid_wasm = plugins_root
+            .join("demo-uuid-gen/target/wasm32-unknown-unknown/release/demo_uuid_gen.wasm");
+        if uuid_wasm.exists() {
+            let out = run_wasm_list_call(
+                &uuid_wasm,
+                "demo-uuid-gen",
+                &[],
+                r#"{"method":"query","query":"5","plugin_id":"demo-uuid-gen","local_data_dir":""}"#,
+            )
+            .expect("demo-uuid-gen.wasm query should succeed");
+            let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+            let items = v["items"].as_array().unwrap();
+            assert_eq!(items.len(), 5, "should include batch x5 + 4 single formats");
+            assert_eq!(items[0]["id"], "uuid-batch");
+        }
+
+        // 2. kill-process (panel mode with process+exec permissions)
+        let kill_wasm = plugins_root
+            .join("kill-process/target/wasm32-unknown-unknown/release/kill_process.wasm");
+        if kill_wasm.exists() {
+            // Without `process` permission, sandbox must reject it
+            assert!(
+                WasmPluginInstance::from_file(&kill_wasm, "kill-process", &[]).is_err(),
+                "kill-process must be rejected without permissions"
+            );
+            let perms = vec!["process".to_string(), "exec".to_string()];
+            let mut sess = crate::panel::PanelSession::spawn(
+                "kill-process",
+                "关闭进程",
+                &kill_wasm,
+                kill_wasm.parent().unwrap(),
+                &perms,
+                "",
+                true,
+                None,
+            )
+            .expect("kill-process.wasm should spawn with process+exec permissions");
+            let view = sess.view.as_ref().expect("should render process list immediately");
+            assert_eq!(view.refresh_ms, Some(3000));
+            sess.shutdown();
+        }
+
+        // 3. hosts-switcher (panel mode with db+fs+exec permissions)
+        let hosts_wasm = plugins_root
+            .join("hosts-switcher/target/wasm32-unknown-unknown/release/hosts_switcher.wasm");
+        if hosts_wasm.exists() {
+            let perms = vec!["db".to_string(), "fs".to_string(), "exec".to_string()];
+            let mut sess = crate::panel::PanelSession::spawn(
+                "hosts-switcher",
+                "Hosts 切换",
+                &hosts_wasm,
+                hosts_wasm.parent().unwrap(),
+                &perms,
+                "",
+                true,
+                None,
+            )
+            .expect("hosts-switcher.wasm should spawn with db+fs+exec permissions");
+            assert!(sess.view.is_some());
+            sess.shutdown();
+        }
+
+        // 4. remote-desktop (panel mode with db+exec permissions)
+        let rdp_wasm = plugins_root
+            .join("remote-desktop/target/wasm32-unknown-unknown/release/remote_desktop.wasm");
+        if rdp_wasm.exists() {
+            let perms = vec!["db".to_string(), "exec".to_string()];
+            let mut sess = crate::panel::PanelSession::spawn(
+                "remote-desktop",
+                "远程桌面管理",
+                &rdp_wasm,
+                rdp_wasm.parent().unwrap(),
+                &perms,
+                "",
+                true,
+                None,
+            )
+            .expect("remote-desktop.wasm should spawn with db+exec permissions");
+            assert!(sess.view.is_some());
+            sess.shutdown();
+        }
     }
 }
