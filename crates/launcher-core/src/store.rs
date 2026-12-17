@@ -38,7 +38,13 @@ pub struct RemotePluginEntry {
     pub version: String,
     pub description: String,
     pub author: String,
+    #[serde(default)]
+    pub badge: String,
+    #[serde(default)]
+    pub mode: String,
     pub keywords: Vec<String>,
+    #[serde(default)]
+    pub matchers: Vec<String>,
     #[serde(default)]
     pub features: Vec<DynamicFeatureSpec>,
     /// Direct download URL to the compiled Windows `.exe` binary (e.g. GitHub Releases asset).
@@ -239,7 +245,10 @@ pub fn install_remote_plugin(
         version: entry.version.clone(),
         description: entry.description.clone(),
         author: entry.author.clone(),
+        badge: entry.badge.clone(),
+        mode: entry.mode.clone(),
         keywords: entry.keywords.clone(),
+        matchers: entry.matchers.clone(),
         features: entry.features.clone(),
         entry: exe_name,
     };

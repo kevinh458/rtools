@@ -2,17 +2,11 @@
 resolver = "3"
 members = [
     "crates/launcher-core",
-    "crates/plugin-pulse-search",
-    "crates/plugin-remote-desktop",
-    "crates/plugin-json-editor",
-    "crates/plugin-screen-recorder",
-    "crates/plugin-hosts",
-    "crates/plugin-kill-process",
     "crates/launcher-app",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 
@@ -47,12 +41,6 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 launcher-core = { path = "crates/launcher-core" }
-plugin-pulse-search = { path = "crates/plugin-pulse-search" }
-plugin-remote-desktop = { path = "crates/plugin-remote-desktop" }
-plugin-json-editor = { path = "crates/plugin-json-editor" }
-plugin-screen-recorder = { path = "crates/plugin-screen-recorder" }
-plugin-hosts = { path = "crates/plugin-hosts" }
-plugin-kill-process = { path = "crates/plugin-kill-process" }
 
 [profile.release]
 opt-level = "z"

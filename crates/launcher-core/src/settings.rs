@@ -200,6 +200,8 @@ pub struct AppSettings {
     pub accent: AccentPreset,
     #[serde(default = "default_true")]
     pub auto_hide_on_blur: bool,
+    #[serde(default = "default_true")]
+    pub auto_paste_clipboard: bool,
     #[serde(default)]
     pub auto_start: bool,
     #[serde(default = "default_placeholder")]
@@ -247,6 +249,7 @@ impl Default for AppSettings {
             appearance: AppearanceMode::Dark,
             accent: AccentPreset::Blue,
             auto_hide_on_blur: true,
+            auto_paste_clipboard: true,
             auto_start: false,
             search_placeholder: default_placeholder(),
             show_animation: ShowAnimationMode::Instant,

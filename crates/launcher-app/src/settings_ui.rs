@@ -1,7 +1,7 @@
 use cpui::{Bitmap, Color, CursorIcon, IconName, Ui, Waker};
 use launcher_core::db::{self, CloudSyncProvider, NamespaceStat};
 use launcher_core::icon_util;
-use launcher_core::plugin::{BuiltinPlugin, InstalledDynamicPlugin};
+use launcher_core::plugin::InstalledDynamicPlugin;
 use launcher_core::settings::{
     AccentPreset, AppSettings, AppearanceMode, HotkeyPreset, ShowAnimationMode, WindowPlaceMode,
 };
@@ -47,7 +47,6 @@ pub struct SettingsActions {
     pub dirs_changed: bool,
     pub rescan_apps: bool,
     pub open_store: bool,
-    pub open_builtin: Option<usize>,
     pub open_dynamic: Option<usize>,
     pub plugins_toggled: bool,
     pub toast: Option<String>,
@@ -224,7 +223,6 @@ impl SettingsViewState {
         logo: &Bitmap,
         app_count: usize,
         is_scanning: bool,
-        plugins: &[Box<dyn BuiltinPlugin>],
         dynamic_plugins: &[InstalledDynamicPlugin],
         mirror_prefix: &str,
         waker: Option<Waker>,
@@ -342,7 +340,7 @@ impl SettingsViewState {
                         self.render_indexing(ui, settings, app_count, is_scanning, &mut act);
                     }
                     SettingsTab::Plugins => {
-                        self.render_plugins(ui, settings, plugins, dynamic_plugins, &mut act);
+                        self.render_plugins(ui, settings, dynamic_plugins, &mut act);
                     }
                     SettingsTab::DataSync => {
                         self.render_data_sync(ui, settings, waker, &mut act);
@@ -439,13 +437,30 @@ impl SettingsViewState {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
                         ui.text("失去焦点时自动隐藏主窗口").font_medium();
-                        ui.text("点击其他应用窗口时自动收起 RTools（置顶或独立分离窗口不受影响）")
+                        ui.text("点击其他应用窗口时自动收起 RTools（置顶或独立插件窗口不受影响）")
                             .text_sm()
                             .muted();
                     });
                     let prev = settings.auto_hide_on_blur;
                     ui.switch(&mut settings.auto_hide_on_blur, "");
                     if settings.auto_hide_on_blur != prev {
+                        let _ = settings.save();
+                    }
+                });
+
+                ui.separator();
+
+                // Auto paste newly copied clipboard content (uTools style)
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text("呼出时自动识别剪贴板新内容").font_medium();
+                        ui.text("复制文本/JSON 后首次呼出自动填入并智能匹配插件；关闭后若无新复制则不再出现")
+                            .text_sm()
+                            .muted();
+                    });
+                    let prev = settings.auto_paste_clipboard;
+                    ui.switch(&mut settings.auto_paste_clipboard, "");
+                    if settings.auto_paste_clipboard != prev {
                         let _ = settings.save();
                     }
                 });
@@ -788,7 +803,6 @@ impl SettingsViewState {
         &mut self,
         ui: &mut Ui<'_>,
         settings: &mut AppSettings,
-        plugins: &[Box<dyn BuiltinPlugin>],
         dynamic_plugins: &[InstalledDynamicPlugin],
         act: &mut SettingsActions,
     ) {
@@ -796,7 +810,7 @@ impl SettingsViewState {
         ui.row().w_fill().items_center().children(|ui| {
             ui.column().w_fill().gap(2).children(|ui| {
                 ui.text("已安装插件管理").font_semibold();
-                ui.text("管理内置插件与外部动态插件的启用状态与触发关键词")
+                ui.text("所有官方与第三方插件均通过插件应用市场按需安装与独立更新（空闲 0 MB 内存）")
                     .text_sm()
                     .muted();
             });
@@ -805,15 +819,34 @@ impl SettingsViewState {
             }
         });
 
-        ui.text(format_args!("内置核心插件 ({})", plugins.len()))
+        if dynamic_plugins.is_empty() {
+            ui.column()
+                .w_fill()
+                .p(20)
+                .gap(10)
+                .items_center()
+                .rounded_lg()
+                .bg(t.surface)
+                .children(|ui| {
+                    ui.text("尚未安装任何插件").font_semibold();
+                    ui.text("前往插件应用市场，一键安装 JSON 编辑器、录屏助手、Pulse 搜索、远程桌面、Hosts 切换、关闭进程等全部官方插件")
+                        .text_sm()
+                        .muted();
+                    if ui.button("打开插件应用市场").primary().small().clicked() {
+                        act.open_store = true;
+                    }
+                });
+            return;
+        }
+
+        ui.text(format_args!("已安装插件 ({})", dynamic_plugins.len()))
             .text_sm()
             .font_medium()
             .muted();
 
-        for (i, p) in plugins.iter().enumerate() {
-            let meta = p.meta();
-            let bmp = icon_util::get_plugin_bitmap(meta.id);
-            let mut enabled = !settings.is_plugin_disabled(meta.id);
+        for (i, dp) in dynamic_plugins.iter().enumerate() {
+            let bmp = icon_util::get_plugin_bitmap(&dp.manifest.id);
+            let mut enabled = !settings.is_plugin_disabled(&dp.manifest.id);
             let prev = enabled;
 
             ui.row()
@@ -827,65 +860,41 @@ impl SettingsViewState {
                     ui.image(&bmp).size(34, 34);
                     ui.column().w_fill().gap(3).children(|ui| {
                         ui.row().gap(6).items_center().children(|ui| {
-                            ui.text(meta.name).font_semibold();
-                            ui.badge(format_args!("v{}", meta.version));
-                            ui.badge(meta.badge).primary();
+                            ui.text(&dp.manifest.name).font_semibold();
+                            ui.badge(format_args!("v{}", dp.manifest.version));
+                            if !dp.manifest.badge.is_empty() {
+                                ui.badge(&dp.manifest.badge).primary();
+                            } else if dp.manifest.is_window_mode() {
+                                ui.badge("独立窗口").primary();
+                            }
                         });
-                        ui.text(meta.description).text_sm().muted();
-                        let kws = meta
-                            .keywords
-                            .iter()
+                        ui.text(&dp.manifest.description).text_sm().muted();
+                        let kws = dp
+                            .manifest
+                            .all_keywords()
+                            .into_iter()
                             .take(6)
-                            .copied()
                             .collect::<Vec<_>>()
                             .join(" / ");
-                        ui.text(format_args!("关键词: {kws}")).text_sm().muted();
+                        if !kws.is_empty() {
+                            ui.text(format_args!("关键词: {kws}")).text_sm().muted();
+                        }
                     });
                     if enabled && ui.button("打开").outline().small().clicked() {
-                        act.open_builtin = Some(i);
+                        act.open_dynamic = Some(i);
                     }
                     ui.switch(&mut enabled, "");
                 });
 
             if enabled != prev {
-                settings.set_plugin_disabled(meta.id, !enabled);
+                settings.set_plugin_disabled(&dp.manifest.id, !enabled);
                 let _ = settings.save();
                 act.plugins_toggled = true;
                 act.toast = Some(format!(
                     "插件「{}」已{}",
-                    meta.name,
+                    dp.manifest.name,
                     if enabled { "启用" } else { "禁用" }
                 ));
-            }
-        }
-
-        if !dynamic_plugins.is_empty() {
-            ui.text(format_args!("外部动态插件 ({})", dynamic_plugins.len()))
-                .text_sm()
-                .font_medium()
-                .muted();
-            for (i, dp) in dynamic_plugins.iter().enumerate() {
-                let bmp = icon_util::get_plugin_bitmap("store");
-                ui.row()
-                    .w_fill()
-                    .p(12)
-                    .gap(12)
-                    .items_center()
-                    .rounded_lg()
-                    .bg(t.surface)
-                    .children(|ui| {
-                        ui.image(&bmp).size(32, 32);
-                        ui.column().w_fill().gap(2).children(|ui| {
-                            ui.row().gap(6).items_center().children(|ui| {
-                                ui.text(&dp.manifest.name).font_semibold();
-                                ui.badge(format_args!("v{}", dp.manifest.version));
-                            });
-                            ui.text(&dp.manifest.description).text_sm().muted();
-                        });
-                        if ui.button("运行").outline().small().clicked() {
-                            act.open_dynamic = Some(i);
-                        }
-                    });
             }
         }
     }

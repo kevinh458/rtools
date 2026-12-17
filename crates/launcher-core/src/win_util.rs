@@ -17,6 +17,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
     MONITORINFOEXW, MonitorFromPoint,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
@@ -44,6 +48,49 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+const CF_UNICODETEXT: u32 = 13;
+const MAX_CLIPBOARD_CHARS: usize = 2 * 1024 * 1024;
+
+/// Returns the Windows system-wide clipboard sequence number.
+/// Increments every time any application updates the clipboard.
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+/// Reads plain Unicode text directly from the Windows clipboard without spawning any process.
+/// Returns `None` if the clipboard is busy, does not contain text, is empty, or exceeds 2M chars.
+pub fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle as _) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while len < MAX_CLIPBOARD_CHARS && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(ptr, len);
+            let text = String::from_utf16_lossy(slice);
+            GlobalUnlock(handle as _);
+            if text.trim().is_empty() {
+                None
+            } else {
+                Some(text)
+            }
+        })();
+        CloseClipboard();
+        result
+    }
+}
 
 /// Opens a file, folder, URL, or executable via Windows ShellExecute (`cmd /C start`).
 pub fn shell_open(target: &str) -> Result<(), String> {
@@ -306,7 +353,7 @@ pub fn force_focus_hwnd(hwnd_raw: isize, keep_topmost: bool) -> bool {
 
         // Fallback when Windows Foreground Lock or UIPI rejected SetForegroundWindow:
         // inject a harmless unassigned key-up (0xFF, NEVER Alt/Ctrl/Shift/Win so physically held
-        // hotkey modifiers stay intact; GlobalHotkeyHook also ignores LLKHF_INJECTED) to satisfy
+        // hotkey modifiers stay intact in GetAsyncKeyState / LLKHF_ALTDOWN) to satisfy
         // Windows' foreground activation check, then activate & focus again.
         if GetForegroundWindow() != hwnd {
             let dummy = INPUT {
@@ -633,11 +680,15 @@ fn query_process_name(pid: u32) -> Option<String> {
 // ---------------------------------------------------------------------------
 // Low-Level Global Hotkey Hook (WH_KEYBOARD_LL)
 // ---------------------------------------------------------------------------
-// Uses physical hardware modifier state (`LLKHF_ALTDOWN` + `GetAsyncKeyState`) so holding `Alt`
-// across focus transitions and tapping `Space` repeatedly ALWAYS toggles cleanly without ever
-// leaking spaces into the focused search box (matching uTools behavior).
+// Queries live OS modifier state (`LLKHF_ALTDOWN` + `GetAsyncKeyState`) instead of caching
+// local modifier booleans, so:
+// 1. Holding `Alt` across focus transitions and tapping `Space` repeatedly ALWAYS toggles cleanly
+//    without ever leaking spaces into the search box (matching uTools behavior, since RTools never
+//    injects synthetic Alt key-ups when focusing).
+// 2. Lost key-up events (e.g. UIPI when Alt+Tab moves into an elevated/UAC window, lock screen,
+//    Alt+Shift IME switching, or third-party hooks swallowing Alt-up) can NEVER leave a stale
+//    `HOOK_ALT_DOWN = true` that would later hijack plain `Space` while typing in Microsoft IME.
 
-const LLKHF_INJECTED: u32 = 0x10;
 const LLKHF_ALTDOWN: u32 = 0x20;
 const MOD_MASK_ALT: u32 = 1 << 0;
 const MOD_MASK_CTRL: u32 = 1 << 1;
@@ -647,10 +698,6 @@ static HOOK_TARGET_VK: AtomicU32 = AtomicU32::new(0);
 static HOOK_TARGET_MODS: AtomicU32 = AtomicU32::new(0);
 static HOOK_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_SWALLOWED_DOWN: AtomicBool = AtomicBool::new(false);
-static HOOK_ALT_DOWN: AtomicBool = AtomicBool::new(false);
-static HOOK_CTRL_DOWN: AtomicBool = AtomicBool::new(false);
-static HOOK_SHIFT_DOWN: AtomicBool = AtomicBool::new(false);
-static HOOK_WIN_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_SINK: Mutex<Option<(Sender<()>, cpui::Waker)>> = Mutex::new(None);
 
 fn encode_mods(alt: bool, ctrl: bool, shift: bool) -> u32 {
@@ -674,63 +721,31 @@ unsafe fn async_down(vk: u16) -> bool {
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let msg = wparam as u32;
-        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
-        let is_injected = (kb.flags & LLKHF_INJECTED) != 0;
-
-        // Track physical modifier transitions directly inside WH_KEYBOARD_LL.
-        // Ignore software-injected modifier releases (LLKHF_INJECTED) so focus helpers
-        // that synthesize Alt-up cannot desynchronize a physically held Alt key!
-        let vk = kb.vkCode as u16;
-        if (is_down || is_up) && !is_injected {
-            if vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU {
-                HOOK_ALT_DOWN.store(is_down, Ordering::SeqCst);
-            } else if vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL {
-                HOOK_CTRL_DOWN.store(is_down, Ordering::SeqCst);
-            } else if vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT {
-                HOOK_SHIFT_DOWN.store(is_down, Ordering::SeqCst);
-            } else if vk == VK_LWIN || vk == VK_RWIN {
-                HOOK_WIN_DOWN.store(is_down, Ordering::SeqCst);
-            }
-        }
-
         let target_vk = HOOK_TARGET_VK.load(Ordering::Relaxed);
         if target_vk != 0 && kb.vkCode == target_vk {
+            let msg = wparam as u32;
+            let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+
             if is_down {
                 let alt_flag = (kb.flags & LLKHF_ALTDOWN) != 0;
                 let alt_async = unsafe {
                     async_down(VK_MENU) || async_down(VK_LMENU) || async_down(VK_RMENU)
                 };
-                let alt_tracked = HOOK_ALT_DOWN.load(Ordering::Relaxed);
-                let alt = alt_flag || alt_async || alt_tracked;
+                let alt = alt_flag || alt_async;
 
-                let ctrl_async = unsafe {
+                let ctrl = unsafe {
                     async_down(VK_CONTROL) || async_down(VK_LCONTROL) || async_down(VK_RCONTROL)
                 };
-                if !ctrl_async {
-                    HOOK_CTRL_DOWN.store(false, Ordering::Relaxed);
-                }
-                let ctrl = ctrl_async || HOOK_CTRL_DOWN.load(Ordering::Relaxed);
-
-                let shift_async = unsafe {
+                let shift = unsafe {
                     async_down(VK_SHIFT) || async_down(VK_LSHIFT) || async_down(VK_RSHIFT)
                 };
-                if !shift_async {
-                    HOOK_SHIFT_DOWN.store(false, Ordering::Relaxed);
-                }
-                let shift = shift_async || HOOK_SHIFT_DOWN.load(Ordering::Relaxed);
-
-                let win_async = unsafe { async_down(VK_LWIN) || async_down(VK_RWIN) };
-                if !win_async {
-                    HOOK_WIN_DOWN.store(false, Ordering::Relaxed);
-                }
-                let win = win_async || HOOK_WIN_DOWN.load(Ordering::Relaxed);
+                let win = unsafe { async_down(VK_LWIN) || async_down(VK_RWIN) };
 
                 let cur_mods = encode_mods(alt, ctrl, shift);
                 let need_mods = HOOK_TARGET_MODS.load(Ordering::Relaxed);
 
-                if !win && cur_mods == need_mods {
+                if need_mods != 0 && !win && cur_mods == need_mods {
                     let already_down = HOOK_TRIGGER_DOWN.swap(true, Ordering::SeqCst);
                     HOOK_SWALLOWED_DOWN.store(true, Ordering::SeqCst);
                     if !already_down
@@ -743,6 +758,15 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
                     // Swallow BOTH initial press and auto-repeat so no stray keystroke
                     // (e.g. space) ever leaks into the search box or triggers system menu.
                     return 1;
+                } else {
+                    // Non-hotkey press of target key (e.g. normal Space while typing in IME):
+                    // clear any stale flags if a prior hotkey key-up was lost to UIPI/lock screen.
+                    if HOOK_TRIGGER_DOWN.load(Ordering::Relaxed) {
+                        HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
+                    }
+                    if HOOK_SWALLOWED_DOWN.load(Ordering::Relaxed) {
+                        HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
+                    }
                 }
             } else if is_up {
                 HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
@@ -775,10 +799,6 @@ impl GlobalHotkeyHook {
         HOOK_TARGET_MODS.store(encode_mods(alt, ctrl, shift), Ordering::SeqCst);
         HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
         HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
-        HOOK_ALT_DOWN.store(false, Ordering::SeqCst);
-        HOOK_CTRL_DOWN.store(false, Ordering::SeqCst);
-        HOOK_SHIFT_DOWN.store(false, Ordering::SeqCst);
-        HOOK_WIN_DOWN.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = HOOK_SINK.lock() {
             *guard = Some((tx, waker));
         }

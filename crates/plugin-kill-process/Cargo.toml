@@ -1,9 +1,0 @@
-[package]
-name = "plugin-kill-process"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-cpui.workspace = true
-launcher-core.workspace = true
-sysinfo.workspace = true

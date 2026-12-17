@@ -23,6 +23,27 @@ pub enum ContentMatcher {
 }
 
 impl ContentMatcher {
+    /// Parses a matcher identifier from `plugin.json` / `registry.json`.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "json" | "json_payload" => Some(Self::JsonPayload),
+            "ip" | "ip_or_host_port" | "rdp" => Some(Self::IpOrHostPort),
+            "hosts" | "hosts_rule" => Some(Self::HostsRule),
+            "over" | "over_fallback" => Some(Self::OverFallback),
+            _ => None,
+        }
+    }
+
+    /// Short display badge shown on the Home tile when matched by content.
+    pub fn badge_tag(&self) -> Option<&'static str> {
+        match self {
+            Self::JsonPayload => Some("JSON"),
+            Self::IpOrHostPort => Some("RDP"),
+            Self::HostsRule => Some("Hosts"),
+            Self::OverFallback => Some("搜全盘"),
+        }
+    }
+
     /// Evaluates whether `input` matches this rule and returns a ranking score if matched.
     pub fn match_score(&self, input: &str) -> Option<i32> {
         let s = input.trim();
@@ -235,13 +256,33 @@ pub struct DynamicPluginManifest {
     pub description: String,
     pub author: String,
     #[serde(default)]
+    pub badge: String,
+    /// Execution mode: `"list"` (default JSON-RPC list) or `"window"` (standalone CPUI GUI process).
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
     pub keywords: Vec<String>,
+    #[serde(default)]
+    pub matchers: Vec<String>,
     #[serde(default)]
     pub features: Vec<DynamicFeatureSpec>,
     pub entry: String,
 }
 
 impl DynamicPluginManifest {
+    /// Returns `true` if this plugin runs as a standalone native GUI window process.
+    pub fn is_window_mode(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("window")
+    }
+
+    /// Resolves declared content matchers for clipboard/input smart detection.
+    pub fn parsed_matchers(&self) -> Vec<ContentMatcher> {
+        self.matchers
+            .iter()
+            .filter_map(|m| ContentMatcher::from_name(m))
+            .collect()
+    }
+
     /// Collects all searchable keywords from both top-level `keywords` and uTools-style `features[].cmds`.
     pub fn all_keywords(&self) -> Vec<String> {
         let mut out = self.keywords.clone();
@@ -339,6 +380,51 @@ impl InstalledDynamicPlugin {
             plugin_id: &self.manifest.id,
             local_data_dir,
         })
+    }
+
+    /// Spawns a standalone GUI plugin (`mode == "window"`), passing initial payload, window
+    /// position, and theme preferences via environment variables and a temporary handoff file.
+    pub fn launch_window(
+        &self,
+        payload: &str,
+        pos: Option<(f32, f32)>,
+        appearance: &str,
+        accent: &str,
+    ) -> Result<(), String> {
+        let local_dir = crate::db::plugin_local_data_dir(&self.manifest.id);
+        let payload_file = if !payload.is_empty() {
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let p = local_dir.join(format!("payload_{}_{}.txt", std::process::id(), ts));
+            std::fs::write(&p, payload)
+                .map_err(|e| format!("写入插件载荷文件失败: {e}"))?;
+            Some(p)
+        } else {
+            None
+        };
+
+        let mut cmd = Command::new(&self.exe_path);
+        cmd.current_dir(&self.dir)
+            .env("RTOOLS_PLUGIN_ID", &self.manifest.id)
+            .env("RTOOLS_APPEARANCE", appearance)
+            .env("RTOOLS_ACCENT", accent)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        if let Some(ref pf) = payload_file {
+            cmd.env("RTOOLS_PAYLOAD_FILE", pf);
+        }
+        if let Some((x, y)) = pos {
+            cmd.env("RTOOLS_POS_X", format!("{}", x.round() as i32));
+            cmd.env("RTOOLS_POS_Y", format!("{}", y.round() as i32));
+        }
+
+        cmd.spawn()
+            .map_err(|e| format!("启动窗口插件 {} 失败: {e}", self.manifest.name))?;
+        Ok(())
     }
 
     fn call(&self, req: &DynamicRequest<'_>) -> Result<DynamicResponse, String> {
