@@ -5,7 +5,7 @@
 //!   NO Win32/GUI access. Any module attempting to import unapproved host functions fails at
 //!   instantiation time.
 //! - Deterministic memory cap (`MAX_WASM_MEMORY_BYTES = 16 MiB`) enforced by `StoreLimits`.
-//! - Per-call instruction fuel budget (`FUEL_PER_CALL = 20_000_000`) prevents infinite loops from
+//! - Per-call instruction fuel budget (`FUEL_PER_CALL = 2_000_000_000`) prevents infinite loops from
 //!   freezing the launcher UI.
 //! - Capability-gated host functions under the `"rtools"` import namespace:
 //!   - Always available: `now_millis() -> u64`, `random_u64() -> u64`
@@ -25,6 +25,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 use wasmi::{
@@ -51,8 +52,11 @@ pub const MAX_WASM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum key/value payload size for sandboxed `db_set` calls (1 MiB).
 const MAX_DB_VALUE_BYTES: usize = 1024 * 1024;
 
+/// Maximum raw file size read by `fs_read_base64` (keeps Base64 response inside guest memory).
+const MAX_FS_BASE64_INPUT_BYTES: u64 = 1024 * 1024;
+
 /// Per-call instruction fuel cap (prevents runaway loops while allowing heavy JSON/list work).
-pub const FUEL_PER_CALL: u64 = 200_000_000;
+pub const FUEL_PER_CALL: u64 = 2_000_000_000;
 
 struct WasmHostState {
     plugin_id: String,
@@ -616,6 +620,59 @@ fn register_host_functions(
                 },
             )
             .map_err(|e| format!("注册 rtools.fs_read_text 失败: {e}"))?;
+
+        linker
+            .func_wrap(
+                "rtools",
+                "fs_read_base64",
+                |mut caller: Caller<'_, WasmHostState>, path_ptr: u32, path_len: u32| -> u64 {
+                    let Some(path) = read_guest_string(&caller, path_ptr, path_len, 4096) else {
+                        return write_guest_json(
+                            &mut caller,
+                            &FsReadResponse {
+                                ok: false,
+                                content: String::new(),
+                                error: "无效的文件路径".into(),
+                            },
+                        );
+                    };
+                    let resp = match std::fs::metadata(&path) {
+                        Ok(meta) if meta.len() > MAX_FS_BASE64_INPUT_BYTES => FsReadResponse {
+                            ok: false,
+                            content: String::new(),
+                            error: format!(
+                                "文件过大（{} KiB，上限 {} KiB）",
+                                meta.len() / 1024,
+                                MAX_FS_BASE64_INPUT_BYTES / 1024
+                            ),
+                        },
+                        Ok(meta) if !meta.is_file() => FsReadResponse {
+                            ok: false,
+                            content: String::new(),
+                            error: "目标不是文件".into(),
+                        },
+                        Ok(_) => match std::fs::read(&path) {
+                            Ok(bytes) => FsReadResponse {
+                                ok: true,
+                                content: base64::engine::general_purpose::STANDARD.encode(bytes),
+                                error: String::new(),
+                            },
+                            Err(e) => FsReadResponse {
+                                ok: false,
+                                content: String::new(),
+                                error: format!("{e}"),
+                            },
+                        },
+                        Err(e) => FsReadResponse {
+                            ok: false,
+                            content: String::new(),
+                            error: format!("{e}"),
+                        },
+                    };
+                    write_guest_json(&mut caller, &resp)
+                },
+            )
+            .map_err(|e| format!("注册 rtools.fs_read_base64 失败: {e}"))?;
 
         linker
             .func_wrap(
