@@ -3,7 +3,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
@@ -30,6 +30,7 @@ use windows_sys::Win32::System::Threading::{
     AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
+use windows_sys::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_KEYUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
@@ -38,16 +39,17 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW,
-    EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
-    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow,
+    EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor,
+    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK, HWND_NOTOPMOST,
+    HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
+    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WindowFromPoint,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -360,6 +362,28 @@ pub fn is_hwnd_foreground(hwnd_raw: isize) -> bool {
         return false;
     }
     unsafe { GetForegroundWindow() == hwnd_raw as HWND }
+}
+
+/// Returns whether `hwnd_raw` itself OR a native Win32 dialog/popup owned by `hwnd_raw`
+/// (such as a file/folder picker dialog) is currently the active Windows foreground window.
+pub fn is_hwnd_or_owned_foreground(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let target = hwnd_raw as HWND;
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        if fg == target {
+            return true;
+        }
+        if GetWindow(fg, GW_OWNER) == target {
+            return true;
+        }
+        GetAncestor(fg, GA_ROOTOWNER) == target
+    }
 }
 
 /// Reliably brings an already-visible `hwnd_raw` to foreground and grabs keyboard focus
@@ -1519,6 +1543,116 @@ impl Drop for GlobalMouseHook {
             let _ = t.join();
         }
         if let Some(t) = self.replay_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global Foreground Window Watcher (SetWinEventHook: EVENT_SYSTEM_FOREGROUND)
+// ---------------------------------------------------------------------------
+// Wakes the host immediately whenever Windows switches foreground focus to ANY
+// window (including the desktop background, taskbar, another app, or a detached
+// RTools window), so auto-hide on blur never relies solely on winit delivering
+// `WindowEvent::Focused(false)`.
+
+static FG_HOOK_CHANGED: AtomicBool = AtomicBool::new(false);
+static FG_HOOK_LAST_HWND: AtomicIsize = AtomicIsize::new(0);
+static FG_HOOK_WAKER: Mutex<Option<cpui::Waker>> = Mutex::new(None);
+
+unsafe extern "system" fn win_event_foreground_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    let raw = hwnd as isize;
+    let prev = FG_HOOK_LAST_HWND.swap(raw, Ordering::SeqCst);
+    if raw != prev {
+        FG_HOOK_CHANGED.store(true, Ordering::Release);
+        if let Ok(guard) = FG_HOOK_WAKER.lock()
+            && let Some(ref w) = *guard
+        {
+            w.wake();
+        }
+    }
+}
+
+/// Out-of-context Win32 `EVENT_SYSTEM_FOREGROUND` hook that wakes `cpui::Waker`
+/// whenever the active desktop foreground window changes (zero CPU overhead while idle).
+pub struct GlobalForegroundHook {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl GlobalForegroundHook {
+    pub fn start(waker: cpui::Waker) -> Option<Self> {
+        FG_HOOK_CHANGED.store(false, Ordering::SeqCst);
+        let initial_fg = unsafe { GetForegroundWindow() as isize };
+        FG_HOOK_LAST_HWND.store(initial_fg, Ordering::SeqCst);
+        if let Ok(mut guard) = FG_HOOK_WAKER.lock() {
+            *guard = Some(waker);
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
+        let thread = thread::Builder::new()
+            .name("rtools-fg-hook".into())
+            .spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                let mut msg: MSG = std::mem::zeroed();
+                let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+
+                let hook: HWINEVENTHOOK = SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    std::ptr::null_mut(),
+                    Some(win_event_foreground_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
+                if hook.is_null() {
+                    let _ = ready_tx.send(None);
+                    return;
+                }
+                let _ = ready_tx.send(Some(tid));
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWinEvent(hook);
+            })
+            .ok()?;
+
+        let tid = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .ok()
+            .flatten()?;
+
+        Some(Self {
+            thread_id: tid,
+            thread: Some(thread),
+        })
+    }
+
+    /// Returns `true` if Windows reported a foreground window transition since the last poll.
+    pub fn poll_changed(&self) -> bool {
+        FG_HOOK_CHANGED.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Drop for GlobalForegroundHook {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = FG_HOOK_WAKER.lock() {
+            *guard = None;
+        }
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        }
+        if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }

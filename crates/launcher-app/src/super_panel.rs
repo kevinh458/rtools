@@ -324,19 +324,24 @@ impl SuperPanelState {
         }
 
         // Auto-hide on blur (disabled while actively sampling screen color)
-        let focused_now = ui.window_focused() || hwnd.is_some_and(win_util::is_hwnd_foreground);
-        if self.sub_mode != PanelSubMode::ColorPicker
-            && self.was_focused
-            && !focused_now
-            && self
+        let focused_now = match hwnd {
+            Some(h) => win_util::is_hwnd_or_owned_foreground(h),
+            None => ui.window_focused(),
+        };
+        if self.sub_mode != PanelSubMode::ColorPicker && self.was_focused && !focused_now {
+            let grace_elapsed = self
                 .shown_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(260))
-        {
-            self.was_focused = false;
-            act.hide_panel = true;
-            return act;
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(200));
+            if grace_elapsed {
+                self.was_focused = false;
+                act.hide_panel = true;
+                return act;
+            } else {
+                ui.request_repaint_after(Duration::from_millis(60));
+            }
+        } else if focused_now {
+            self.was_focused = true;
         }
-        self.was_focused = focused_now;
 
         let t = ui.theme();
         let panel_bg = resolve_panel_bg(&settings.super_panel.wallpaper, t.is_dark(), t.background);

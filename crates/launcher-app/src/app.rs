@@ -42,6 +42,66 @@ enum ViewMode {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostCenterTab {
+    Store,
+    Settings,
+}
+
+enum DetachedContent {
+    /// Lightweight persistent panel plugin (`mode: "panel"`, WASM or native IPC)
+    Panel {
+        plugin_id: String,
+        plugin_name: String,
+        plugin_dir: std::path::PathBuf,
+        plugin_icon: String,
+        session: PanelSession,
+        panel_ui: PanelUiState,
+        sub_query: String,
+        last_query: String,
+    },
+    /// JSON-RPC list plugin (`mode: ""` / `"list"`, WASM or native)
+    List {
+        plugin: InstalledDynamicPlugin,
+        sub_query: String,
+        last_query: String,
+        items: Vec<DynamicQueryItem>,
+        selected: usize,
+    },
+    /// Built-in Host Center (Plugin Marketplace & Settings Center)
+    HostCenter {
+        active_tab: HostCenterTab,
+    },
+}
+
+struct DetachedWindow {
+    window: Window,
+    opened_seen: bool,
+    hwnd: Option<isize>,
+    hwnd_configured: bool,
+    pinned: bool,
+    want_focus: bool,
+    input_press_origin: Option<(f32, f32)>,
+    toast: Option<(String, Instant)>,
+    content: DetachedContent,
+}
+
+impl DetachedWindow {
+    fn shutdown(mut self) {
+        if let DetachedContent::Panel { ref mut session, .. } = self.content {
+            session.shutdown();
+        }
+    }
+
+    fn plugin_id(&self) -> Option<&str> {
+        match &self.content {
+            DetachedContent::Panel { plugin_id, .. } => Some(plugin_id.as_str()),
+            DetachedContent::List { plugin, .. } => Some(plugin.manifest.id.as_str()),
+            DetachedContent::HostCenter { .. } => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum GridAction {
     DynamicPlugin {
@@ -151,6 +211,13 @@ enum TileContextAction {
     },
     RevealLocation(AppEntry),
     LaunchAsAdmin(AppEntry),
+    OpenPluginDetached {
+        index: usize,
+        initial_query: String,
+        feature_code: Option<String>,
+    },
+    OpenStoreDetached,
+    OpenSettingsDetached,
     AboutPlugin(String),
     OpenPluginDir(String),
 }
@@ -185,6 +252,7 @@ pub struct RToolsApp {
     instance: Option<SingleInstance>,
     hotkey_hook: Option<win_util::GlobalHotkeyHook>,
     mouse_hook: Option<win_util::GlobalMouseHook>,
+    fg_hook: Option<win_util::GlobalForegroundHook>,
     shortcuts: Option<GlobalShortcuts>,
     registered_hotkey: HotkeyPreset,
     last_hotkey_at: Option<Instant>,
@@ -257,6 +325,13 @@ pub struct RToolsApp {
     panel_ui: PanelUiState,
     panel_last_query: String,
     panel_waker: Option<Waker>,
+
+    // Independent detached windows (all panel/list plugins + Plugin Marketplace / Settings)
+    detached_windows: Vec<DetachedWindow>,
+    next_detached_id: u64,
+    pending_open_detached: Vec<(Window, Options)>,
+    pending_focus_window: Option<Window>,
+    pending_close_windows: Vec<Window>,
 
     // Current view in main window
     mode: ViewMode,
@@ -346,6 +421,7 @@ impl RToolsApp {
             instance,
             hotkey_hook: None,
             mouse_hook: None,
+            fg_hook: None,
             shortcuts: None,
             registered_hotkey,
             last_hotkey_at: None,
@@ -404,6 +480,11 @@ impl RToolsApp {
             panel_ui: PanelUiState::new(),
             panel_last_query: String::new(),
             panel_waker: None,
+            detached_windows: Vec::new(),
+            next_detached_id: 1,
+            pending_open_detached: Vec::new(),
+            pending_focus_window: None,
+            pending_close_windows: Vec::new(),
             mode: ViewMode::Home,
             store_settings,
             remote_registry: None,
@@ -537,6 +618,19 @@ impl RToolsApp {
             return;
         }
 
+        // Respect per-plugin "自动分离为独立窗口" setting for panel & list plugins
+        if self.settings.plugin_config(&pid).auto_detach {
+            self.open_dynamic_plugin_detached(
+                idx,
+                initial_query,
+                feature_code,
+                self.last_known_pos,
+                true,
+                self.panel_waker.clone(),
+            );
+            return;
+        }
+
         if dp.manifest.is_panel_mode() {
             self.leave_current_plugin();
             let dark_mode = !matches!(self.settings.appearance, AppearanceMode::Light);
@@ -607,6 +701,465 @@ impl RToolsApp {
         self.sel_col = 0;
         self.apps_expanded = false;
         self.invalidate_grid();
+    }
+
+    fn alloc_detached_window(&mut self) -> Window {
+        let id = self.next_detached_id;
+        self.next_detached_id += 1;
+        Window::named(("rtools-detached", id))
+    }
+
+    fn detached_spawn_pos(&self, base_pos: Option<(f32, f32)>) -> Option<(f32, f32)> {
+        let (x, y) = base_pos.or(self.last_known_pos)?;
+        if self.detached_windows.is_empty() {
+            Some((x, y))
+        } else {
+            let offset = ((self.detached_windows.len() as f32) * 26.0) % 130.0;
+            Some((x + offset, y + offset))
+        }
+    }
+
+    fn close_detached_by_plugin_id(&mut self, plugin_id: &str) {
+        let mut i = 0;
+        while i < self.detached_windows.len() {
+            if self.detached_windows[i].plugin_id() == Some(plugin_id) {
+                let removed = self.detached_windows.remove(i);
+                self.pending_close_windows.push(removed.window);
+                removed.shutdown();
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Switches to Store or Settings; if a detached HostCenter window is already open,
+    /// activates that tab in the detached window and focuses it instead of duplicating.
+    /// Returns `true` if handled by an existing detached window.
+    fn enter_host_center(&mut self, tab: HostCenterTab, waker: Option<Waker>) -> bool {
+        if let Some(dw) = self.detached_windows.iter_mut().find(|d| {
+            matches!(d.content, DetachedContent::HostCenter { .. })
+        }) {
+            dw.content = DetachedContent::HostCenter { active_tab: tab };
+            dw.want_focus = true;
+            let win = dw.window;
+            self.pending_focus_window = Some(win);
+            self.leave_current_plugin();
+            self.want_hide_window = true;
+            if let Some(w) = waker {
+                w.wake();
+            }
+            return true;
+        }
+        self.leave_current_plugin();
+        self.mode = match tab {
+            HostCenterTab::Store => ViewMode::Store,
+            HostCenterTab::Settings => ViewMode::Settings,
+        };
+        false
+    }
+
+    /// Opens Plugin Marketplace or Settings Center directly in an independent detached window.
+    fn open_host_center_detached(
+        &mut self,
+        tab: HostCenterTab,
+        base_pos: Option<(f32, f32)>,
+        hide_main: bool,
+        waker: Option<Waker>,
+    ) {
+        if let Some(dw) = self.detached_windows.iter_mut().find(|d| {
+            matches!(d.content, DetachedContent::HostCenter { .. })
+        }) {
+            dw.content = DetachedContent::HostCenter { active_tab: tab };
+            dw.want_focus = true;
+            let win = dw.window;
+            self.pending_focus_window = Some(win);
+            if hide_main {
+                self.leave_current_plugin();
+                self.want_hide_window = true;
+            }
+            if let Some(w) = waker {
+                w.wake();
+            }
+            return;
+        }
+
+        let spawn_pos = self.detached_spawn_pos(base_pos);
+        if hide_main {
+            self.leave_current_plugin();
+            self.want_hide_window = true;
+        }
+
+        let (title, icon_key) = match tab {
+            HostCenterTab::Store => ("插件应用市场 - RTools", "store"),
+            HostCenterTab::Settings => ("管理中心 - RTools", "settings"),
+        };
+        let window = self.alloc_detached_window();
+        let mut opts = Options::new(title)
+            .size(920, 640)
+            .min_size(720, 480)
+            .decorations(false)
+            .resizable(true)
+            .icon(icon_util::get_plugin_bitmap(icon_key));
+        if let Some((x, y)) = spawn_pos {
+            opts = opts.position(x, y);
+        } else {
+            opts = opts.centered();
+        }
+        self.pending_open_detached.push((window, opts));
+        self.detached_windows.push(DetachedWindow {
+            window,
+            opened_seen: false,
+            hwnd: None,
+            hwnd_configured: false,
+            pinned: false,
+            want_focus: true,
+            input_press_origin: None,
+            toast: None,
+            content: DetachedContent::HostCenter { active_tab: tab },
+        });
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// Launches any external plugin (`window`, `panel`, or `list`) directly in its own
+    /// independent floating window.
+    fn open_dynamic_plugin_detached(
+        &mut self,
+        idx: usize,
+        initial_query: &str,
+        feature_code: Option<&str>,
+        base_pos: Option<(f32, f32)>,
+        hide_main: bool,
+        waker: Option<Waker>,
+    ) {
+        let Some(dp) = self.dynamic_plugins.get(idx).cloned() else {
+            return;
+        };
+        if let Some(reason) = dp.manifest.incompatibility_reason(env!("CARGO_PKG_VERSION")) {
+            self.show_toast(reason);
+            return;
+        }
+        let pid = dp.manifest.id.clone();
+        self.app_index.record_launch(&format!("dyn:{pid}"));
+
+        if dp.manifest.is_window_mode() {
+            match dp.launch_window(
+                initial_query,
+                feature_code,
+                base_pos.or(self.last_known_pos),
+                self.appearance_env_str(),
+                self.accent_env_str(),
+            ) {
+                Ok(()) => {
+                    if hide_main {
+                        self.leave_current_plugin();
+                        self.want_hide_window = true;
+                    }
+                }
+                Err(e) => self.show_toast(e),
+            }
+            return;
+        }
+
+        let spawn_pos = self.detached_spawn_pos(base_pos);
+        let icon = icon_util::get_plugin_bitmap_for(
+            &dp.manifest.id,
+            Some(&dp.dir),
+            Some(&dp.manifest.icon),
+        );
+
+        if dp.manifest.is_panel_mode() {
+            let dark_mode = !matches!(self.settings.appearance, AppearanceMode::Light);
+            match PanelSession::spawn(
+                &dp.manifest.id,
+                &dp.manifest.name,
+                &dp.exe_path,
+                &dp.dir,
+                &dp.manifest.permissions,
+                initial_query,
+                dark_mode,
+                waker.clone().or_else(|| self.panel_waker.clone()),
+            ) {
+                Ok(session) => {
+                    if hide_main {
+                        self.leave_current_plugin();
+                        self.want_hide_window = true;
+                    }
+                    let window = self.alloc_detached_window();
+                    let mut opts = Options::new(format!("{} - RTools", dp.manifest.name))
+                        .size(WINDOW_WIDTH, 600.0)
+                        .min_size(640, 380)
+                        .decorations(false)
+                        .resizable(true)
+                        .icon(icon);
+                    if let Some((x, y)) = spawn_pos {
+                        opts = opts.position(x, y);
+                    } else {
+                        opts = opts.centered();
+                    }
+                    self.pending_open_detached.push((window, opts));
+                    self.detached_windows.push(DetachedWindow {
+                        window,
+                        opened_seen: false,
+                        hwnd: None,
+                        hwnd_configured: false,
+                        pinned: false,
+                        want_focus: true,
+                        input_press_origin: None,
+                        toast: None,
+                        content: DetachedContent::Panel {
+                            plugin_id: dp.manifest.id,
+                            plugin_name: dp.manifest.name,
+                            plugin_dir: dp.dir,
+                            plugin_icon: dp.manifest.icon,
+                            session,
+                            panel_ui: PanelUiState::new(),
+                            sub_query: initial_query.to_string(),
+                            last_query: initial_query.to_string(),
+                        },
+                    });
+                    if let Some(w) = waker.or_else(|| self.panel_waker.clone()) {
+                        w.wake();
+                    }
+                }
+                Err(e) => self.show_toast(e),
+            }
+            return;
+        }
+
+        // JSON-RPC list plugin detached window
+        let mut items = Vec::new();
+        let mut toast = None;
+        match dp.query(initial_query) {
+            Ok(resp) => {
+                items = resp.items;
+                if let Some(m) = resp.message {
+                    toast = Some((m, Instant::now() + Duration::from_secs(3)));
+                }
+            }
+            Err(e) => {
+                toast = Some((e, Instant::now() + Duration::from_secs(3)));
+            }
+        }
+        if hide_main {
+            self.leave_current_plugin();
+            self.want_hide_window = true;
+        }
+        let window = self.alloc_detached_window();
+        let mut opts = Options::new(format!("{} - RTools", dp.manifest.name))
+            .size(760, 520)
+            .min_size(560, 340)
+            .decorations(false)
+            .resizable(true)
+            .icon(icon);
+        if let Some((x, y)) = spawn_pos {
+            opts = opts.position(x, y);
+        } else {
+            opts = opts.centered();
+        }
+        self.pending_open_detached.push((window, opts));
+        self.detached_windows.push(DetachedWindow {
+            window,
+            opened_seen: false,
+            hwnd: None,
+            hwnd_configured: false,
+            pinned: false,
+            want_focus: true,
+            input_press_origin: None,
+            toast,
+            content: DetachedContent::List {
+                plugin: dp,
+                sub_query: initial_query.to_string(),
+                last_query: initial_query.to_string(),
+                items,
+                selected: 0,
+            },
+        });
+        if let Some(w) = waker.or_else(|| self.panel_waker.clone()) {
+            w.wake();
+        }
+    }
+
+    /// Detaches the active view in the main window (any Panel/List plugin, Plugin Marketplace,
+    /// or Settings Center) into its own independent floating window and hides the main window,
+    /// preserving live session state with zero restart.
+    fn detach_current_view(&mut self, current_pos: Option<(f32, f32)>, waker: Option<Waker>) {
+        match self.mode {
+            ViewMode::Home => {}
+            ViewMode::Store => {
+                self.open_host_center_detached(HostCenterTab::Store, current_pos, true, waker);
+            }
+            ViewMode::Settings => {
+                self.open_host_center_detached(HostCenterTab::Settings, current_pos, true, waker);
+            }
+            ViewMode::DynamicPlugin(idx) => {
+                let Some(dp) = self.dynamic_plugins.get(idx).cloned() else {
+                    return;
+                };
+                let spawn_pos = self.detached_spawn_pos(current_pos);
+                let icon = icon_util::get_plugin_bitmap_for(
+                    &dp.manifest.id,
+                    Some(&dp.dir),
+                    Some(&dp.manifest.icon),
+                );
+                let sub_query = self.sub_query.clone();
+
+                if let Some(session) = self.panel_session.take() {
+                    // Move live PanelSession + PanelUiState directly with zero state loss
+                    let pref_h = session
+                        .view
+                        .as_ref()
+                        .and_then(|v| v.preferred_height)
+                        .map(|h| h.clamp(420.0, 680.0))
+                        .unwrap_or(600.0);
+                    let panel_ui = std::mem::take(&mut self.panel_ui);
+                    let last_query = std::mem::take(&mut self.panel_last_query);
+
+                    self.leave_current_plugin();
+                    self.want_hide_window = true;
+
+                    let window = self.alloc_detached_window();
+                    let mut opts = Options::new(format!("{} - RTools", dp.manifest.name))
+                        .size(WINDOW_WIDTH, pref_h)
+                        .min_size(640, 380)
+                        .decorations(false)
+                        .resizable(true)
+                        .icon(icon);
+                    if let Some((x, y)) = spawn_pos {
+                        opts = opts.position(x, y);
+                    } else {
+                        opts = opts.centered();
+                    }
+                    self.pending_open_detached.push((window, opts));
+                    self.detached_windows.push(DetachedWindow {
+                        window,
+                        opened_seen: false,
+                        hwnd: None,
+                        hwnd_configured: false,
+                        pinned: false,
+                        want_focus: true,
+                        input_press_origin: None,
+                        toast: None,
+                        content: DetachedContent::Panel {
+                            plugin_id: dp.manifest.id,
+                            plugin_name: dp.manifest.name,
+                            plugin_dir: dp.dir,
+                            plugin_icon: dp.manifest.icon,
+                            session,
+                            panel_ui,
+                            sub_query,
+                            last_query,
+                        },
+                    });
+                    if let Some(w) = waker.or_else(|| self.panel_waker.clone()) {
+                        w.wake();
+                    }
+                } else {
+                    // Move live List plugin items & query
+                    let items = std::mem::take(&mut self.dynamic_items);
+                    let last_query = std::mem::take(&mut self.dynamic_last_query);
+                    let selected = self.dynamic_selected;
+
+                    self.leave_current_plugin();
+                    self.want_hide_window = true;
+
+                    let window = self.alloc_detached_window();
+                    let mut opts = Options::new(format!("{} - RTools", dp.manifest.name))
+                        .size(760, 520)
+                        .min_size(560, 340)
+                        .decorations(false)
+                        .resizable(true)
+                        .icon(icon);
+                    if let Some((x, y)) = spawn_pos {
+                        opts = opts.position(x, y);
+                    } else {
+                        opts = opts.centered();
+                    }
+                    self.pending_open_detached.push((window, opts));
+                    self.detached_windows.push(DetachedWindow {
+                        window,
+                        opened_seen: false,
+                        hwnd: None,
+                        hwnd_configured: false,
+                        pinned: false,
+                        want_focus: true,
+                        input_press_origin: None,
+                        toast: None,
+                        content: DetachedContent::List {
+                            plugin: dp,
+                            sub_query,
+                            last_query,
+                            items,
+                            selected,
+                        },
+                    });
+                    if let Some(w) = waker.or_else(|| self.panel_waker.clone()) {
+                        w.wake();
+                    }
+                }
+            }
+        }
+    }
+
+    fn is_main_focused(&self, ui_focused: Option<bool>) -> bool {
+        if let Some(hwnd) = self.main_hwnd {
+            win_util::is_hwnd_or_owned_foreground(hwnd)
+        } else {
+            ui_focused.unwrap_or(false)
+        }
+    }
+
+    /// Evaluates auto-hide-on-blur for `Window::MAIN`.
+    /// Returns `Some(wait)` if blur was observed during the brief post-show grace window so
+    /// the caller can re-check once the grace period elapses (never swallowing the blur!).
+    fn check_main_blur_auto_hide(
+        &mut self,
+        ui_focused: Option<bool>,
+        fg_changed: bool,
+    ) -> Option<Duration> {
+        let focused_now = self.is_main_focused(ui_focused);
+        if focused_now {
+            if !self.was_window_focused {
+                self.want_focus_input = true;
+            }
+            self.was_window_focused = true;
+            return None;
+        }
+
+        if self.want_hide_window
+            || !self.settings.auto_hide_on_blur
+            || self.main_pinned
+            || self.pending_force_focus
+        {
+            return None;
+        }
+
+        const BLUR_GRACE: Duration = Duration::from_millis(120);
+        let elapsed = self.shown_at.map(|t| t.elapsed());
+
+        if self.was_window_focused {
+            match elapsed {
+                Some(e) if e < BLUR_GRACE => {
+                    // Keep `was_window_focused = true` so we hide immediately after grace expires!
+                    return Some(BLUR_GRACE.saturating_sub(e) + Duration::from_millis(15));
+                }
+                _ => {
+                    self.was_window_focused = false;
+                    self.hidden_by_blur_at = Some(Instant::now());
+                    self.want_hide_window = true;
+                    return None;
+                }
+            }
+        }
+
+        // Fallback: even if focus never latched after show, hide if the user explicitly switched
+        // foreground to another window (e.g. clicked desktop background) after initial settle.
+        if fg_changed && elapsed.is_some_and(|e| e >= Duration::from_millis(450)) {
+            self.hidden_by_blur_at = Some(Instant::now());
+            self.want_hide_window = true;
+        }
+        None
     }
 
     fn sync_mouse_hook(&mut self, waker: Waker) {
@@ -701,6 +1254,7 @@ impl RToolsApp {
         self.desktop_initialized = true;
         self.register_global_hotkey(app.waker());
         self.sync_mouse_hook(app.waker());
+        self.fg_hook = win_util::GlobalForegroundHook::start(app.waker());
         self.sync_float_ball_window(app);
         self.want_sync_float_ball = false;
         self.want_sync_mouse_hook = false;
@@ -795,6 +1349,7 @@ impl RToolsApp {
         self.pending_reposition = true;
         self.pending_force_focus = true;
         app.show_window(Window::MAIN);
+        app.focus_window(Window::MAIN);
         if let Some(hwnd) = self.main_hwnd
             && win_util::is_hwnd_visible(hwnd)
         {
@@ -837,6 +1392,23 @@ impl RToolsApp {
             win_util::set_window_alpha(hwnd, 255, true);
         }
         ui.hide_window();
+    }
+
+    fn render_main_detach_button(&mut self, ui: &mut Ui<'_>, waker: Option<Waker>) {
+        let detach_resp = ui
+            .button("")
+            .icon(IconName::ExternalLink)
+            .icon_only()
+            .ghost()
+            .small()
+            .tooltip("分离为独立窗口 (Ctrl+D)")
+            .response();
+        if detach_resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        if detach_resp.clicked() {
+            self.detach_current_view(ui.window_position(), waker);
+        }
     }
 
     fn render_main_pin_button(&mut self, ui: &mut Ui<'_>) {
@@ -1299,12 +1871,10 @@ impl RToolsApp {
                 }
             }
             GridAction::OpenStore => {
-                self.leave_current_plugin();
-                self.mode = ViewMode::Store;
+                self.enter_host_center(HostCenterTab::Store, waker);
             }
             GridAction::OpenSettings => {
-                self.leave_current_plugin();
-                self.mode = ViewMode::Settings;
+                self.enter_host_center(HostCenterTab::Settings, waker);
             }
             GridAction::RescanApps => {
                 self.app_index.trigger_rescan(waker);
@@ -1463,6 +2033,18 @@ impl RToolsApp {
         self.dynamic_plugins = store::load_installed_dynamic_plugins();
         self.dynamic_tokens = build_dynamic_tokens(&self.dynamic_plugins);
         self.dynamic_version += 1;
+        // Refresh cached plugin metadata in any detached List windows after hot-update
+        for dw in &mut self.detached_windows {
+            if let DetachedContent::List { plugin, .. } = &mut dw.content
+                && let Some(fresh) = self
+                    .dynamic_plugins
+                    .iter()
+                    .find(|d| d.manifest.id == plugin.manifest.id)
+                    .cloned()
+            {
+                *plugin = fresh;
+            }
+        }
         self.invalidate_grid();
     }
 
@@ -1673,12 +2255,31 @@ impl RToolsApp {
                     }
                 });
             }
-            GridAction::DynamicPlugin { id, name, .. } => {
+            GridAction::DynamicPlugin {
+                index,
+                id,
+                name,
+                initial_query,
+                feature_code,
+                ..
+            } => {
                 let pin_k = format!("plugin:{id}");
                 let sp_id = format!("sp:plugin:{id}");
                 let in_sp = settings.super_panel.items.iter().any(|it| it.id == sp_id);
 
                 ui.context_menu(&resp).children(|ui| {
+                    if ui
+                        .menu_item("在独立窗口中打开")
+                        .icon(IconName::ExternalLink)
+                        .clicked()
+                    {
+                        *ctx_action = Some(TileContextAction::OpenPluginDetached {
+                            index: *index,
+                            initial_query: initial_query.clone(),
+                            feature_code: feature_code.clone(),
+                        });
+                    }
+                    ui.menu_separator();
                     let pin_label = if is_pinned {
                         "取消固定到\"搜索框\""
                     } else {
@@ -1712,6 +2313,28 @@ impl RToolsApp {
                         .clicked()
                     {
                         *ctx_action = Some(TileContextAction::OpenPluginDir(id.clone()));
+                    }
+                });
+            }
+            GridAction::OpenStore => {
+                ui.context_menu(&resp).children(|ui| {
+                    if ui
+                        .menu_item("在独立窗口中打开")
+                        .icon(IconName::ExternalLink)
+                        .clicked()
+                    {
+                        *ctx_action = Some(TileContextAction::OpenStoreDetached);
+                    }
+                });
+            }
+            GridAction::OpenSettings => {
+                ui.context_menu(&resp).children(|ui| {
+                    if ui
+                        .menu_item("在独立窗口中打开")
+                        .icon(IconName::ExternalLink)
+                        .clicked()
+                    {
+                        *ctx_action = Some(TileContextAction::OpenSettingsDetached);
                     }
                 });
             }
@@ -1776,10 +2399,39 @@ impl RToolsApp {
                     Err(e) => self.show_toast(e),
                 }
             }
+            TileContextAction::OpenPluginDetached {
+                index,
+                initial_query,
+                feature_code,
+            } => {
+                self.open_dynamic_plugin_detached(
+                    index,
+                    &initial_query,
+                    feature_code.as_deref(),
+                    self.last_known_pos,
+                    true,
+                    self.panel_waker.clone(),
+                );
+            }
+            TileContextAction::OpenStoreDetached => {
+                self.open_host_center_detached(
+                    HostCenterTab::Store,
+                    self.last_known_pos,
+                    true,
+                    self.panel_waker.clone(),
+                );
+            }
+            TileContextAction::OpenSettingsDetached => {
+                self.open_host_center_detached(
+                    HostCenterTab::Settings,
+                    self.last_known_pos,
+                    true,
+                    self.panel_waker.clone(),
+                );
+            }
             TileContextAction::AboutPlugin(pid) => {
-                self.leave_current_plugin();
                 self.store_ui.select_plugin(pid);
-                self.mode = ViewMode::Store;
+                self.enter_host_center(HostCenterTab::Store, self.panel_waker.clone());
             }
             TileContextAction::OpenPluginDir(pid) => {
                 if let Some(dp) = self.dynamic_plugins.iter().find(|d| d.manifest.id == pid) {
@@ -1905,7 +2557,18 @@ impl RToolsApp {
         }
     }
 
-    fn render_store(&mut self, ui: &mut Ui<'_>) {
+    fn show_toast_in(&mut self, detached_win: Option<Window>, msg: impl Into<String>) {
+        let m = msg.into();
+        if let Some(win) = detached_win
+            && let Some(dw) = self.detached_windows.iter_mut().find(|d| d.window == win)
+        {
+            dw.toast = Some((m, Instant::now() + Duration::from_secs(3)));
+            return;
+        }
+        self.show_toast(m);
+    }
+
+    fn render_store_body(&mut self, ui: &mut Ui<'_>, detached_win: Option<Window>) {
         let waker = Some(ui.waker());
         // Auto-check updates whenever opening Plugin Marketplace (with 60s cooldown)
         let should_auto_check = !self.store_loading
@@ -1934,25 +2597,27 @@ impl RToolsApp {
         }
         if act.save_store_settings {
             let _ = launcher_core::save_json("store_settings.json", &self.store_settings);
-            self.show_toast("插件源配置已保存");
+            self.show_toast_in(detached_win, "插件源配置已保存");
         }
         if act.reload_installed {
             self.reload_dynamic_plugins();
-            self.show_toast(format!(
-                "已加载 {} 个外部 Rust 插件",
-                self.dynamic_plugins.len()
-            ));
+            self.show_toast_in(
+                detached_win,
+                format!("已加载 {} 个外部 Rust 插件", self.dynamic_plugins.len()),
+            );
         }
         if let Some(entry) = act.install_entry {
             self.install_remote(entry, waker.clone());
         }
         if let Some(id) = act.uninstall_id {
+            // Shut down any open detached windows for this plugin first so files are not locked
+            self.close_detached_by_plugin_id(&id);
             match store::uninstall_plugin(&id) {
                 Ok(()) => {
                     self.reload_dynamic_plugins();
-                    self.show_toast(format!("已卸载插件 {id}"));
+                    self.show_toast_in(detached_win, format!("已卸载插件 {id}"));
                 }
-                Err(e) => self.show_toast(e),
+                Err(e) => self.show_toast_in(detached_win, e),
             }
         }
         if !act.batch_install.is_empty() {
@@ -1961,22 +2626,173 @@ impl RToolsApp {
             self.batch_install_plugins(act.batch_update, "更新", waker.clone());
         }
         if let Some((idx, init_q)) = act.open_dynamic {
-            self.open_dynamic_plugin(idx, &init_q, None);
+            if detached_win.is_some() {
+                if let Some(dp) = self.dynamic_plugins.get(idx) {
+                    let pid = dp.manifest.id.clone();
+                    if dp.manifest.is_window_mode() || self.settings.plugin_config(&pid).auto_detach
+                    {
+                        self.open_dynamic_plugin_detached(
+                            idx,
+                            &init_q,
+                            None,
+                            ui.window_position(),
+                            false,
+                            waker.clone(),
+                        );
+                    } else {
+                        self.open_dynamic_plugin(idx, &init_q, None);
+                        if matches!(self.mode, ViewMode::DynamicPlugin(_)) {
+                            self.want_show_main_from_panel = true;
+                            ui.waker().wake();
+                        }
+                    }
+                }
+            } else {
+                self.open_dynamic_plugin(idx, &init_q, None);
+            }
             return;
         }
         if act.open_settings {
             self.settings_view.active_tab = SettingsTab::General;
-            self.mode = ViewMode::Settings;
+            if let Some(win) = detached_win
+                && let Some(dw) = self.detached_windows.iter_mut().find(|d| d.window == win)
+            {
+                dw.content = DetachedContent::HostCenter {
+                    active_tab: HostCenterTab::Settings,
+                };
+            } else {
+                self.mode = ViewMode::Settings;
+            }
         } else if act.open_my_data {
             self.settings_view.active_tab = SettingsTab::MyData;
             self.settings_view.stats_dirty = true;
-            self.mode = ViewMode::Settings;
+            if let Some(win) = detached_win
+                && let Some(dw) = self.detached_windows.iter_mut().find(|d| d.window == win)
+            {
+                dw.content = DetachedContent::HostCenter {
+                    active_tab: HostCenterTab::Settings,
+                };
+            } else {
+                self.mode = ViewMode::Settings;
+            }
         }
         if act.settings_changed {
             self.invalidate_grid();
         }
         if let Some(m) = act.toast {
-            self.show_toast(m);
+            self.show_toast_in(detached_win, m);
+        }
+    }
+
+    fn render_settings_body(
+        &mut self,
+        ui: &mut Ui<'_>,
+        waker: Option<Waker>,
+        detached_win: Option<Window>,
+    ) {
+        let act = self.settings_view.render(
+            ui,
+            &mut self.settings,
+            &self.logo_bitmap,
+            self.app_index.count(),
+            self.app_index.is_scanning(),
+            &self.dynamic_plugins,
+            &self.store_settings.mirror_prefix,
+            waker.clone(),
+        );
+        if act.hotkey_changed {
+            self.want_hotkey_reload = true;
+        }
+        if act.theme_changed {
+            ui.request_repaint();
+        }
+        if act.dirs_changed {
+            self.app_index
+                .set_custom_dirs(self.settings.custom_scan_dirs.clone(), waker.clone());
+        }
+        if act.local_launch_changed {
+            self.app_index.set_local_launch(
+                self.settings.local_launch_enabled,
+                self.settings.local_launch_items.clone(),
+                waker.clone(),
+            );
+            self.invalidate_grid();
+        }
+        if act.float_ball_changed {
+            self.want_sync_float_ball = true;
+            ui.waker().wake();
+        }
+        if act.reset_float_ball_pos {
+            self.want_reset_float_ball_pos = true;
+            ui.waker().wake();
+        }
+        if act.super_panel_changed {
+            self.want_sync_mouse_hook = true;
+            ui.waker().wake();
+        }
+        if act.preview_super_panel {
+            let (cx, cy) = win_util::cursor_pos().unwrap_or((600, 400));
+            self.want_open_super_panel = Some((cx, cy, None));
+            ui.waker().wake();
+        }
+        if act.rescan_apps {
+            self.app_index.trigger_rescan(waker.clone());
+            self.show_toast_in(detached_win, "正在重新扫描系统与已安装应用…");
+        }
+        if act.plugins_toggled {
+            self.invalidate_grid();
+        }
+        if let Some(pid) = act.open_store_plugin {
+            self.store_ui.select_plugin(pid);
+            if let Some(win) = detached_win
+                && let Some(dw) = self.detached_windows.iter_mut().find(|d| d.window == win)
+            {
+                dw.content = DetachedContent::HostCenter {
+                    active_tab: HostCenterTab::Store,
+                };
+            } else {
+                self.mode = ViewMode::Store;
+            }
+        } else if act.open_store {
+            self.store_ui.selected_plugin_id = None;
+            if let Some(win) = detached_win
+                && let Some(dw) = self.detached_windows.iter_mut().find(|d| d.window == win)
+            {
+                dw.content = DetachedContent::HostCenter {
+                    active_tab: HostCenterTab::Store,
+                };
+            } else {
+                self.mode = ViewMode::Store;
+            }
+        }
+        if let Some(i) = act.open_dynamic {
+            if detached_win.is_some() {
+                if let Some(dp) = self.dynamic_plugins.get(i) {
+                    let pid = dp.manifest.id.clone();
+                    if dp.manifest.is_window_mode() || self.settings.plugin_config(&pid).auto_detach
+                    {
+                        self.open_dynamic_plugin_detached(
+                            i,
+                            "",
+                            None,
+                            ui.window_position(),
+                            false,
+                            waker.clone(),
+                        );
+                    } else {
+                        self.open_dynamic_plugin(i, "", None);
+                        if matches!(self.mode, ViewMode::DynamicPlugin(_)) {
+                            self.want_show_main_from_panel = true;
+                            ui.waker().wake();
+                        }
+                    }
+                }
+            } else {
+                self.open_dynamic_plugin(i, "", None);
+            }
+        }
+        if let Some(m) = act.toast {
+            self.show_toast_in(detached_win, m);
         }
     }
 
@@ -2128,6 +2944,693 @@ impl RToolsApp {
             }
         }
     }
+
+    fn render_detached_window(&mut self, win_idx: usize, ui: &mut Ui<'_>) {
+        // Keep theme & appearance synced across all detached windows even while main window is hidden
+        if self.applied_accent != self.settings.accent {
+            self.applied_accent = self.settings.accent;
+            ui.set_themes(
+                rtools_light_theme(self.settings.accent),
+                rtools_dark_theme(self.settings.accent),
+            );
+        }
+        if self.applied_appearance != self.settings.appearance {
+            self.applied_appearance = self.settings.appearance;
+            ui.set_appearance(to_cpui_appearance(self.settings.appearance));
+        }
+
+        let waker = Some(ui.waker());
+        let mut close_me = false;
+        let mut toggle_theme_req = false;
+        let cur_win = match self.detached_windows.get(win_idx) {
+            Some(dw) => dw.window,
+            None => return,
+        };
+
+        // First-frame Win32 polish: Win11 rounded corners while KEEPING taskbar presence
+        if let Some(dw) = self.detached_windows.get_mut(win_idx) {
+            if !dw.hwnd_configured
+                && let Some(hwnd) = extract_hwnd(ui)
+            {
+                dw.hwnd = Some(hwnd);
+                win_util::configure_launcher_window(hwnd, false);
+                dw.hwnd_configured = true;
+            }
+            if let Some((_, until)) = &dw.toast {
+                if Instant::now() >= *until {
+                    dw.toast = None;
+                } else {
+                    ui.request_repaint_after(Duration::from_millis(300));
+                }
+            }
+        } else {
+            return;
+        }
+
+        // Branch 1: Detached HostCenter (Plugin Marketplace & Settings Center)
+        let host_tab = match self.detached_windows[win_idx].content {
+            DetachedContent::HostCenter { active_tab } => Some(active_tab),
+            _ => None,
+        };
+        if let Some(mut active_tab) = host_tab {
+            let t = ui.theme();
+            let pill_bg = if t.is_dark() {
+                Color::hex(0x303036)
+            } else {
+                t.muted
+            };
+            let active_pill = if t.is_dark() {
+                Color::hex(0x45454e)
+            } else {
+                t.background
+            };
+            let upd_plugins = self.updatable_plugin_count();
+            let plugin_total = self
+                .remote_registry
+                .as_ref()
+                .map_or(self.dynamic_plugins.len(), |r| r.plugins.len());
+            let mut pinned = self.detached_windows[win_idx].pinned;
+            let mut input_press_origin = self.detached_windows[win_idx].input_press_origin;
+            let mut want_focus = self.detached_windows[win_idx].want_focus;
+            let is_maximized = ui.window_maximized();
+            let toast_msg = self.detached_windows[win_idx]
+                .toast
+                .as_ref()
+                .map(|(m, _)| m.clone());
+
+            ui.column()
+                .fill()
+                .bg(t.background)
+                .bordered()
+                .children(|ui| {
+                    // Frameless draggable top bar
+                    ui.row()
+                        .w_fill()
+                        .h(52)
+                        .px(14)
+                        .gap(8)
+                        .items_center()
+                        .bg(t.surface)
+                        .drag_window()
+                        .children(|ui| {
+                            // Switcher capsule: [管理中心 | 插件应用市场]
+                            ui.row()
+                                .h(34)
+                                .px(4)
+                                .gap(2)
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .items_center()
+                                .children(|ui| {
+                                    let is_settings = active_tab == HostCenterTab::Settings;
+                                    let mut mgmt_row = ui
+                                        .row()
+                                        .h(28)
+                                        .px(10)
+                                        .gap(6)
+                                        .rounded_full()
+                                        .items_center();
+                                    if is_settings {
+                                        mgmt_row = mgmt_row.bg(active_pill);
+                                    } else {
+                                        mgmt_row = mgmt_row.hover(|s| s.bg(active_pill.alpha(0.7)));
+                                    }
+                                    let (_, mgmt_resp) =
+                                        mgmt_row.children_with_response(|ui| {
+                                            ui.image(&self.logo_bitmap).size(18, 18);
+                                            if is_settings {
+                                                ui.text("管理中心").text_sm().font_semibold();
+                                            } else {
+                                                ui.text("管理中心").text_sm().font_medium();
+                                            }
+                                        });
+                                    if mgmt_resp.hovered() {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if mgmt_resp.clicked() {
+                                        active_tab = HostCenterTab::Settings;
+                                    }
+
+                                    let is_store = active_tab == HostCenterTab::Store;
+                                    let mut store_row = ui
+                                        .row()
+                                        .h(28)
+                                        .px(10)
+                                        .gap(6)
+                                        .rounded_full()
+                                        .items_center();
+                                    if is_store {
+                                        store_row = store_row.bg(active_pill);
+                                    } else {
+                                        store_row =
+                                            store_row.hover(|s| s.bg(active_pill.alpha(0.7)));
+                                    }
+                                    let (_, store_resp) =
+                                        store_row.children_with_response(|ui| {
+                                            if is_store {
+                                                ui.text("插件应用市场").text_sm().font_semibold();
+                                            } else {
+                                                ui.text("插件应用市场").text_sm().muted();
+                                            }
+                                            if upd_plugins > 0 {
+                                                ui.badge(format_args!("{upd_plugins}")).primary();
+                                            }
+                                        });
+                                    if store_resp.hovered() {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if store_resp.clicked() {
+                                        active_tab = HostCenterTab::Store;
+                                    }
+                                });
+
+                            if active_tab == HostCenterTab::Store {
+                                let search_ph = format!("搜索 {plugin_total} 款插件应用...");
+                                let prev_sq = self.store_ui.search_query.clone();
+                                let input_w =
+                                    estimate_input_width(&self.store_ui.search_query, 190.0, 360.0);
+                                let resp = ui
+                                    .text_input(&mut self.store_ui.search_query)
+                                    .placeholder(search_ph)
+                                    .unframed()
+                                    .w(input_w)
+                                    .response();
+                                handle_input_drag(ui, &resp, &mut input_press_origin);
+                                if want_focus {
+                                    ui.focus(&resp);
+                                    want_focus = false;
+                                }
+                                if self.store_ui.search_query != prev_sq
+                                    && !self.store_ui.search_query.trim().is_empty()
+                                {
+                                    self.store_ui.selected_plugin_id = None;
+                                }
+                            } else {
+                                want_focus = false;
+                            }
+
+                            // Dedicated blank drag handle filling remaining title bar width
+                            ui.row().w_fill().h_fill().drag_window().children(|_| {});
+
+                            render_detached_window_controls(
+                                ui,
+                                &mut pinned,
+                                is_maximized,
+                                &mut close_me,
+                            );
+                        });
+
+                    ui.separator();
+
+                    match active_tab {
+                        HostCenterTab::Store => {
+                            self.render_store_body(ui, Some(cur_win));
+                        }
+                        HostCenterTab::Settings => {
+                            self.render_settings_body(ui, waker.clone(), Some(cur_win));
+                        }
+                    }
+
+                    if let Some(ref msg) = toast_msg {
+                        ui.separator();
+                        ui.row().w_fill().px(14).py(6).bg_muted().children(|ui| {
+                            ui.text(msg).text_sm().font_medium();
+                        });
+                    }
+                });
+
+            if let Some(pos) = self.detached_windows.iter().position(|d| d.window == cur_win) {
+                let dw = &mut self.detached_windows[pos];
+                dw.pinned = pinned;
+                dw.input_press_origin = input_press_origin;
+                dw.want_focus = want_focus;
+                if let DetachedContent::HostCenter { active_tab: cur } = dw.content
+                    && cur != active_tab
+                    && active_tab != host_tab.unwrap()
+                {
+                    dw.content = DetachedContent::HostCenter { active_tab };
+                }
+                if close_me {
+                    let removed = self.detached_windows.remove(pos);
+                    removed.shutdown();
+                    ui.close_window();
+                }
+            }
+            return;
+        }
+
+        // Branch 2: Detached Panel / List plugin
+        let mut copied_clip = false;
+        {
+            let dw = &mut self.detached_windows[win_idx];
+
+            // Pre-frame polling & keyboard capture
+            match &mut dw.content {
+                DetachedContent::Panel {
+                    session,
+                    sub_query,
+                    last_query,
+                    ..
+                } => {
+                    let effects = session.poll();
+                    for eff in effects {
+                        if let Some(msg) = eff.toast {
+                            dw.toast = Some((msg, Instant::now() + Duration::from_secs(3)));
+                        }
+                        if let Some(text) = eff.copy_text {
+                            ui.copy_text(&text);
+                            copied_clip = true;
+                        }
+                        if let Some(url) = eff.open_url {
+                            let _ = win_util::shell_open(&url);
+                        }
+                        if let Some(path) = eff.reveal_path {
+                            let _ = win_util::reveal_in_explorer(&path);
+                        }
+                        if let Some(sq) = eff.set_sub_query {
+                            *sub_query = sq.clone();
+                            *last_query = sq;
+                        }
+                        if eff.toggle_theme {
+                            toggle_theme_req = true;
+                        }
+                        if eff.close_plugin {
+                            close_me = true;
+                        }
+                    }
+                    if let Some(view) = session.view.clone()
+                        && !view.capture_keys.is_empty()
+                    {
+                        let mut key_msgs = Vec::new();
+                        PanelUiState::capture_pre_input_keys(ui, &view, &mut key_msgs);
+                        for m in key_msgs {
+                            session.send(&m);
+                        }
+                    }
+                }
+                DetachedContent::List {
+                    plugin,
+                    items,
+                    selected,
+                    ..
+                } => {
+                    if !items.is_empty() {
+                        if ui.take_key(Key::Down) {
+                            *selected = (*selected + 1).min(items.len() - 1);
+                        }
+                        if ui.take_key(Key::Up) {
+                            *selected = selected.saturating_sub(1);
+                        }
+                        if ui.take_key(Key::Enter)
+                            && let Some(item) = items.get(*selected).cloned()
+                        {
+                            match plugin.execute(&item.id, &item.payload) {
+                                Ok(resp) => {
+                                    if let Some(c) = resp.copy_text {
+                                        ui.copy_text(&c);
+                                        copied_clip = true;
+                                    }
+                                    if let Some(u) = resp.open_url {
+                                        let _ = win_util::shell_open(&u);
+                                    }
+                                    if let Some(m) = resp.message {
+                                        dw.toast =
+                                            Some((m, Instant::now() + Duration::from_secs(3)));
+                                    }
+                                }
+                                Err(e) => {
+                                    dw.toast = Some((e, Instant::now() + Duration::from_secs(3)));
+                                }
+                            }
+                        }
+                    }
+                }
+                DetachedContent::HostCenter { .. } => unreachable!(),
+            }
+
+            let t = ui.theme();
+            let is_maximized = ui.window_maximized();
+
+            ui.column()
+                .fill()
+                .bg(t.background)
+                .bordered()
+                .children(|ui| {
+                    // Frameless draggable title bar
+                    ui.row()
+                        .w_fill()
+                        .h(48)
+                        .px(12)
+                        .gap(10)
+                        .items_center()
+                        .bg(t.surface)
+                        .drag_window()
+                        .children(|ui| {
+                            match &mut dw.content {
+                                DetachedContent::Panel {
+                                    plugin_id,
+                                    plugin_name,
+                                    plugin_dir,
+                                    plugin_icon,
+                                    session,
+                                    sub_query,
+                                    ..
+                                } => {
+                                    let bmp = icon_util::get_plugin_bitmap_for(
+                                        plugin_id,
+                                        Some(plugin_dir),
+                                        Some(plugin_icon),
+                                    );
+                                    ui.image(&bmp).size(24, 24);
+                                    ui.text(plugin_name.as_str()).font_semibold();
+
+                                    let uses_sub = session
+                                        .view
+                                        .as_ref()
+                                        .is_some_and(|v| v.uses_sub_input);
+                                    if uses_sub {
+                                        let ph = session
+                                            .view
+                                            .as_ref()
+                                            .map(|v| v.sub_input_placeholder.clone())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or_else(|| "输入关键词过滤…".to_string());
+                                        let input_w =
+                                            estimate_input_width(sub_query, 170.0, 360.0);
+                                        let resp = ui
+                                            .text_input(sub_query)
+                                            .placeholder(ph)
+                                            .small()
+                                            .w(input_w)
+                                            .response();
+                                        handle_input_drag(ui, &resp, &mut dw.input_press_origin);
+                                        if dw.want_focus {
+                                            ui.focus(&resp);
+                                            dw.want_focus = false;
+                                        }
+                                        let (_, blank_resp) = ui
+                                            .row()
+                                            .w_fill()
+                                            .h_fill()
+                                            .drag_window()
+                                            .children_with_response(|_| {});
+                                        if blank_resp.clicked() {
+                                            dw.want_focus = true;
+                                        }
+                                    } else {
+                                        dw.want_focus = false;
+                                        ui.row().w_fill().h_fill().drag_window().children(|_| {});
+                                    }
+                                }
+                                DetachedContent::List {
+                                    plugin, sub_query, ..
+                                } => {
+                                    let bmp = icon_util::get_plugin_bitmap_for(
+                                        &plugin.manifest.id,
+                                        Some(&plugin.dir),
+                                        Some(&plugin.manifest.icon),
+                                    );
+                                    ui.image(&bmp).size(24, 24);
+                                    ui.text(&plugin.manifest.name).font_semibold();
+                                    let input_w = estimate_input_width(sub_query, 180.0, 380.0);
+                                    let resp = ui
+                                        .text_input(sub_query)
+                                        .placeholder("输入关键词过滤…")
+                                        .small()
+                                        .w(input_w)
+                                        .response();
+                                    handle_input_drag(ui, &resp, &mut dw.input_press_origin);
+                                    if dw.want_focus {
+                                        ui.focus(&resp);
+                                        dw.want_focus = false;
+                                    }
+                                    let (_, blank_resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h_fill()
+                                        .drag_window()
+                                        .children_with_response(|_| {});
+                                    if blank_resp.clicked() {
+                                        dw.want_focus = true;
+                                    }
+                                }
+                                DetachedContent::HostCenter { .. } => unreachable!(),
+                            }
+
+                            render_detached_window_controls(
+                                ui,
+                                &mut dw.pinned,
+                                is_maximized,
+                                &mut close_me,
+                            );
+                        });
+
+                    ui.separator();
+
+                    // Plugin body
+                    match &mut dw.content {
+                        DetachedContent::Panel {
+                            session,
+                            panel_ui,
+                            sub_query,
+                            last_query,
+                            ..
+                        } => {
+                            if *sub_query != *last_query {
+                                *last_query = sub_query.clone();
+                                session.send(&HostToPanelMsg::QueryChange {
+                                    query: sub_query.clone(),
+                                });
+                            }
+                            let view_opt = session.view.clone();
+                            let err_opt = session.last_error.clone();
+                            if let Some(view) = view_opt {
+                                let mut outgoing = Vec::new();
+                                panel_ui.render(ui, &view, &mut outgoing);
+                                for msg in outgoing {
+                                    session.send(&msg);
+                                }
+                            } else if let Some(err) = err_opt {
+                                ui.column()
+                                    .fill()
+                                    .p(28)
+                                    .gap(8)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.text("轻量插件运行异常").font_semibold();
+                                        ui.text(err).text_sm().muted();
+                                    });
+                            } else {
+                                ui.column()
+                                    .fill()
+                                    .p(32)
+                                    .gap(10)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.spinner();
+                                        ui.text("正在加载轻量插件…").text_sm().muted();
+                                    });
+                            }
+                        }
+                        DetachedContent::List {
+                            plugin,
+                            sub_query,
+                            last_query,
+                            items,
+                            selected,
+                        } => {
+                            if *sub_query != *last_query {
+                                *last_query = sub_query.clone();
+                                match plugin.query(sub_query) {
+                                    Ok(resp) => {
+                                        *items = resp.items;
+                                        *selected = 0;
+                                        if let Some(m) = resp.message {
+                                            dw.toast =
+                                                Some((m, Instant::now() + Duration::from_secs(3)));
+                                        }
+                                    }
+                                    Err(e) => {
+                                        items.clear();
+                                        dw.toast =
+                                            Some((e, Instant::now() + Duration::from_secs(3)));
+                                    }
+                                }
+                            }
+
+                            if items.is_empty() {
+                                ui.column().fill().p(28).items_center().children(|ui| {
+                                    ui.text("在顶部输入框键入内容以调用此插件").muted();
+                                });
+                            } else {
+                                let items_snap = items.clone();
+                                let sel = *selected;
+                                let mut clicked_idx: Option<usize> = None;
+                                ui.list(items_snap.len())
+                                    .row_height(46)
+                                    .fill()
+                                    .show(|ui, i| {
+                                        let item = &items_snap[i];
+                                        let bg = if i == sel {
+                                            t.accent.alpha(0.18)
+                                        } else {
+                                            t.background
+                                        };
+                                        let (_, resp) = ui
+                                            .row()
+                                            .fill()
+                                            .px(14)
+                                            .gap(8)
+                                            .items_center()
+                                            .bg(bg)
+                                            .children_with_response(|ui| {
+                                                ui.column().w_fill().gap(1).children(|ui| {
+                                                    ui.text(&item.title).font_medium();
+                                                    if !item.subtitle.is_empty() {
+                                                        ui.text(&item.subtitle).text_sm().muted();
+                                                    }
+                                                });
+                                                if !item.badge.is_empty() {
+                                                    ui.badge(&item.badge);
+                                                }
+                                            });
+                                        if resp.hovered() {
+                                            ui.set_cursor(CursorIcon::Pointer);
+                                        }
+                                        if resp.clicked() {
+                                            clicked_idx = Some(i);
+                                        }
+                                    });
+                                if let Some(ci) = clicked_idx
+                                    && let Some(item) = items.get(ci).cloned()
+                                {
+                                    match plugin.execute(&item.id, &item.payload) {
+                                        Ok(resp) => {
+                                            if let Some(c) = resp.copy_text {
+                                                ui.copy_text(&c);
+                                                copied_clip = true;
+                                            }
+                                            if let Some(u) = resp.open_url {
+                                                let _ = win_util::shell_open(&u);
+                                            }
+                                            if let Some(m) = resp.message {
+                                                dw.toast = Some((
+                                                    m,
+                                                    Instant::now() + Duration::from_secs(3),
+                                                ));
+                                            }
+                                        }
+                                        Err(e) => {
+                                            dw.toast =
+                                                Some((e, Instant::now() + Duration::from_secs(3)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DetachedContent::HostCenter { .. } => unreachable!(),
+                    }
+
+                    if let Some((ref msg, _)) = dw.toast {
+                        ui.separator();
+                        ui.row().w_fill().px(14).py(6).bg_muted().children(|ui| {
+                            ui.text(msg).text_sm().font_medium();
+                        });
+                    }
+                });
+        }
+
+        if copied_clip {
+            self.last_consumed_clip_seq = win_util::clipboard_sequence_number();
+        }
+        if toggle_theme_req {
+            self.settings.appearance = match self.settings.appearance {
+                AppearanceMode::Light => AppearanceMode::Dark,
+                _ => AppearanceMode::Light,
+            };
+            let _ = self.settings.save();
+        }
+        if close_me {
+            let removed = self.detached_windows.remove(win_idx);
+            removed.shutdown();
+            ui.close_window();
+        }
+    }
+}
+
+fn render_detached_window_controls(
+    ui: &mut Ui<'_>,
+    pinned: &mut bool,
+    is_maximized: bool,
+    close_me: &mut bool,
+) {
+    let pin_btn = ui
+        .button("")
+        .icon(IconName::Pin)
+        .icon_only()
+        .small()
+        .tooltip(if *pinned { "取消置顶" } else { "窗口置顶" });
+    let pin_resp = if *pinned {
+        pin_btn.primary().response()
+    } else {
+        pin_btn.ghost().response()
+    };
+    if pin_resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    if pin_resp.clicked() {
+        *pinned = !*pinned;
+        ui.set_always_on_top(*pinned);
+    }
+
+    let min_resp = ui
+        .button("")
+        .icon(IconName::Minus)
+        .icon_only()
+        .ghost()
+        .small()
+        .tooltip("最小化")
+        .response();
+    if min_resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    if min_resp.clicked() {
+        ui.minimize_window();
+    }
+
+    let max_resp = ui
+        .button("")
+        .icon(if is_maximized {
+            IconName::WindowRestore
+        } else {
+            IconName::WindowMaximize
+        })
+        .icon_only()
+        .ghost()
+        .small()
+        .tooltip(if is_maximized { "还原窗口" } else { "最大化" })
+        .response();
+    if max_resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    if max_resp.clicked() {
+        ui.set_window_maximized(!is_maximized);
+    }
+
+    let close_resp = ui
+        .button("")
+        .icon(IconName::Close)
+        .icon_only()
+        .ghost()
+        .small()
+        .tooltip("关闭窗口")
+        .response();
+    if close_resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    if close_resp.clicked() {
+        *close_me = true;
+    }
 }
 
 impl App for RToolsApp {
@@ -2138,6 +3641,11 @@ impl App for RToolsApp {
             return true;
         }
         if window == super_panel_window() {
+            return true;
+        }
+        if let Some(pos) = self.detached_windows.iter().position(|d| d.window == window) {
+            let removed = self.detached_windows.remove(pos);
+            removed.shutdown();
             return true;
         }
         true
@@ -2204,6 +3712,46 @@ impl App for RToolsApp {
             self.open_dynamic_plugin(idx, "", None);
             if matches!(self.mode, ViewMode::DynamicPlugin(_)) {
                 self.want_show_main_from_panel = true;
+            }
+        }
+
+        // Flush pending detached window opens / closes / focus requests
+        for (win, opts) in self.pending_open_detached.drain(..) {
+            app.open_window(win, opts);
+            app.focus_window(win);
+        }
+        for win in self.pending_close_windows.drain(..) {
+            if app.windows().contains(&win) {
+                app.close_window(win);
+            }
+        }
+        if let Some(win) = self.pending_focus_window.take()
+            && app.windows().contains(&win)
+        {
+            app.show_window(win);
+            app.focus_window(win);
+            if let Some(dw) = self.detached_windows.iter().find(|d| d.window == win)
+                && let Some(hwnd) = dw.hwnd
+            {
+                let _ = win_util::force_focus_hwnd(hwnd, dw.pinned);
+            }
+        }
+
+        // Prune detached windows closed externally (e.g. Alt+F4 / taskbar close).
+        // Only prune once the window has actually appeared in `app.windows()`, since
+        // `app.open_window(...)` creates the OS window after `update()` returns.
+        let open_windows = app.windows().to_vec();
+        let mut dw_idx = 0;
+        while dw_idx < self.detached_windows.len() {
+            let win = self.detached_windows[dw_idx].window;
+            if open_windows.contains(&win) {
+                self.detached_windows[dw_idx].opened_seen = true;
+                dw_idx += 1;
+            } else if self.detached_windows[dw_idx].opened_seen {
+                let removed = self.detached_windows.remove(dw_idx);
+                removed.shutdown();
+            } else {
+                dw_idx += 1;
             }
         }
 
@@ -2282,14 +3830,14 @@ impl App for RToolsApp {
                     self.sync_float_ball_window(app);
                 }
                 "settings" => {
-                    self.leave_current_plugin();
-                    self.mode = ViewMode::Settings;
-                    show_and_focus = true;
+                    if !self.enter_host_center(HostCenterTab::Settings, Some(app.waker())) {
+                        show_and_focus = true;
+                    }
                 }
                 "store" => {
-                    self.leave_current_plugin();
-                    self.mode = ViewMode::Store;
-                    show_and_focus = true;
+                    if !self.enter_host_center(HostCenterTab::Store, Some(app.waker())) {
+                        show_and_focus = true;
+                    }
                 }
                 "rescan" => {
                     self.app_index.trigger_rescan(Some(app.waker()));
@@ -2352,6 +3900,22 @@ impl App for RToolsApp {
             self.perform_hide_main(app);
         }
 
+        // React immediately to Windows EVENT_SYSTEM_FOREGROUND changes (e.g. clicking desktop
+        // background, taskbar, another app, or a detached plugin window) even if winit did not
+        // deliver WindowEvent::Focused(false).
+        let fg_changed = self
+            .fg_hook
+            .as_ref()
+            .is_some_and(win_util::GlobalForegroundHook::poll_changed);
+        let main_still_visible =
+            app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN);
+        if main_still_visible && !show_and_focus && !hotkey_toggle && !tray_toggle {
+            let _ = self.check_main_blur_auto_hide(None, fg_changed);
+            if self.want_hide_window {
+                self.perform_hide_main(app);
+            }
+        }
+
         while let Ok(evt) = self.store_rx.try_recv() {
             match evt {
                 StoreBgEvent::Progress(prog) => {
@@ -2412,13 +3976,23 @@ impl App for RToolsApp {
                     self.reload_dynamic_plugins();
                     self.store_status =
                         format!("✓ 插件 {name} (v{ver}) 已安装/更新，可直接搜索关键词使用");
-                    self.show_toast(self.store_status.clone());
+                    let host_dw = self
+                        .detached_windows
+                        .iter()
+                        .find(|d| matches!(d.content, DetachedContent::HostCenter { .. }))
+                        .map(|d| d.window);
+                    self.show_toast_in(host_dw, self.store_status.clone());
                 }
                 StoreBgEvent::PluginInstalled(Err(e)) => {
                     self.store_loading = false;
                     self.store_progress = None;
                     self.store_status = format!("✗ {e}");
-                    self.show_toast(e);
+                    let host_dw = self
+                        .detached_windows
+                        .iter()
+                        .find(|d| matches!(d.content, DetachedContent::HostCenter { .. }))
+                        .map(|d| d.window);
+                    self.show_toast_in(host_dw, e);
                 }
                 StoreBgEvent::BatchFinished {
                     action_label,
@@ -2438,7 +4012,12 @@ impl App for RToolsApp {
                             failed.join("；")
                         );
                     }
-                    self.show_toast(self.store_status.clone());
+                    let host_dw = self
+                        .detached_windows
+                        .iter()
+                        .find(|d| matches!(d.content, DetachedContent::HostCenter { .. }))
+                        .map(|d| d.window);
+                    self.show_toast_in(host_dw, self.store_status.clone());
                 }
             }
         }
@@ -2449,8 +4028,15 @@ impl App for RToolsApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Dispatch detached independent windows first
+        let cur_win = ui.window();
+        if let Some(pos) = self.detached_windows.iter().position(|d| d.window == cur_win) {
+            self.render_detached_window(pos, ui);
+            return;
+        }
+
         // Dispatch secondary windows: Floating Ball & Super Panel
-        if ui.window() == float_ball_window() {
+        if cur_win == float_ball_window() {
             let act = self.float_ball.render(ui, &self.logo_bitmap);
             if let Some(pos) = act.pos_changed {
                 self.settings.float_ball_pos = Some(pos);
@@ -2550,7 +4136,7 @@ impl App for RToolsApp {
         if self.pending_force_focus {
             let timed_out = self
                 .shown_at
-                .is_some_and(|t| t.elapsed() >= Duration::from_millis(600));
+                .is_some_and(|t| t.elapsed() >= Duration::from_millis(450));
             if timed_out {
                 self.pending_force_focus = false;
             } else if let Some(hwnd) = self.main_hwnd {
@@ -2561,8 +4147,11 @@ impl App for RToolsApp {
                     } else {
                         win_util::force_focus_hwnd(hwnd, self.main_pinned)
                     };
-                    if is_fg && ui.window_focused() {
+                    if is_fg {
+                        // Foreground acquired: stop retrying immediately so we never steal focus
+                        // back if the user clicks the desktop background or another app.
                         self.pending_force_focus = false;
+                        self.was_window_focused = true;
                         self.want_focus_input = true;
                     } else {
                         ui.request_repaint_after(Duration::from_millis(25));
@@ -2594,24 +4183,8 @@ impl App for RToolsApp {
         {
             win_util::ensure_hwnd_keyboard_focus(hwnd);
         }
-        let focused_now = ui.window_focused() || hwnd_fg;
-        if focused_now && !self.was_window_focused {
-            self.want_focus_input = true;
-        }
-        if self.settings.auto_hide_on_blur
-            && !self.main_pinned
-            && !self.pending_force_focus
-            && self.was_window_focused
-            && !focused_now
-            && self
-                .shown_at
-                .is_none_or(|t| t.elapsed() >= Duration::from_millis(240))
-        {
-            self.was_window_focused = false;
-            self.hidden_by_blur_at = Some(Instant::now());
-            self.want_hide_window = true;
-        } else {
-            self.was_window_focused = focused_now;
+        if let Some(wait) = self.check_main_blur_auto_hide(Some(ui.window_focused()), false) {
+            ui.request_repaint_after(wait);
         }
 
         if let Some((_, until)) = &self.toast {
@@ -2624,9 +4197,15 @@ impl App for RToolsApp {
 
         let waker = Some(ui.waker());
 
+        if !self.want_hide_window
+            && !matches!(self.mode, ViewMode::Home)
+            && ui.shortcut_pressed(Shortcut::command('d'))
+        {
+            self.detach_current_view(ui.window_position(), waker.clone());
+        }
+
         if !self.want_hide_window && ui.shortcut_pressed(Shortcut::command(',')) {
-            self.leave_current_plugin();
-            self.mode = ViewMode::Settings;
+            self.enter_host_center(HostCenterTab::Settings, waker.clone());
         }
 
         // Esc tiered dismiss:
@@ -2952,7 +4531,7 @@ impl App for RToolsApp {
                                         .clicked()
                                     {
                                         self.store_ui.selected_plugin_id = None;
-                                        self.mode = ViewMode::Store;
+                                        self.enter_host_center(HostCenterTab::Store, waker.clone());
                                     }
                                     let settings_label = if has_app_upd {
                                         "管理中心与设置（发现主程序新版）"
@@ -2967,7 +4546,10 @@ impl App for RToolsApp {
                                         if has_app_upd {
                                             self.settings_view.active_tab = SettingsTab::About;
                                         }
-                                        self.mode = ViewMode::Settings;
+                                        self.enter_host_center(
+                                            HostCenterTab::Settings,
+                                            waker.clone(),
+                                        );
                                     }
                                     ui.menu_separator();
                                     if ui
@@ -3022,7 +4604,7 @@ impl App for RToolsApp {
                             match panel_sub {
                                 Some((false, _)) => {
                                     // Panel plugin manages its own internal inputs; leave top bar draggable.
-                                    ui.row().w_fill().h(36).drag_window().children(|_| {});
+                                    ui.row().w_fill().h_fill().drag_window().children(|_| {});
                                     self.want_focus_input = false;
                                 }
                                 Some((true, placeholder)) => {
@@ -3031,11 +4613,13 @@ impl App for RToolsApp {
                                     } else {
                                         placeholder
                                     };
+                                    let input_w =
+                                        estimate_input_width(&self.sub_query, 180.0, 420.0);
                                     let resp = ui
                                         .text_input(&mut self.sub_query)
                                         .placeholder(ph)
                                         .small()
-                                        .w_fill()
+                                        .w(input_w)
                                         .response();
                                     if handle_input_drag(ui, &resp, &mut self.input_press_origin) {
                                         self.want_focus_input = true;
@@ -3044,13 +4628,24 @@ impl App for RToolsApp {
                                         ui.focus(&resp);
                                         self.want_focus_input = false;
                                     }
+                                    let (_, blank_resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h_fill()
+                                        .drag_window()
+                                        .children_with_response(|_| {});
+                                    if blank_resp.clicked() {
+                                        self.want_focus_input = true;
+                                    }
                                 }
                                 None => {
+                                    let input_w =
+                                        estimate_input_width(&self.sub_query, 200.0, 420.0);
                                     let resp = ui
                                         .text_input(&mut self.sub_query)
                                         .placeholder("输入关键词调用外部 Rust 插件…")
                                         .small()
-                                        .w_fill()
+                                        .w(input_w)
                                         .response();
                                     if handle_input_drag(ui, &resp, &mut self.input_press_origin) {
                                         self.want_focus_input = true;
@@ -3061,8 +4656,18 @@ impl App for RToolsApp {
                                         ui.focus(&resp);
                                         self.want_focus_input = false;
                                     }
+                                    let (_, blank_resp) = ui
+                                        .row()
+                                        .w_fill()
+                                        .h_fill()
+                                        .drag_window()
+                                        .children_with_response(|_| {});
+                                    if blank_resp.clicked() {
+                                        self.want_focus_input = true;
+                                    }
                                 }
                             }
+                            self.render_main_detach_button(ui, waker.clone());
                             self.render_main_pin_button(ui);
                             let close_resp = ui
                                 .button("")
@@ -3145,23 +4750,31 @@ impl App for RToolsApp {
                                         });
                                 });
 
-                            // Market search input (Screenshot 6: "搜索 N 款插件应用...")
+                            // Market search input (draggable both on input and trailing bar space)
                             let plugin_total = self
                                 .remote_registry
                                 .as_ref()
                                 .map_or(self.dynamic_plugins.len(), |r| r.plugins.len());
                             let search_ph = format!("搜索 {plugin_total} 款插件应用...");
                             let prev_sq = self.store_ui.search_query.clone();
-                            ui.text_input(&mut self.store_ui.search_query)
+                            let input_w =
+                                estimate_input_width(&self.store_ui.search_query, 190.0, 340.0);
+                            let search_resp = ui
+                                .text_input(&mut self.store_ui.search_query)
                                 .placeholder(search_ph)
                                 .unframed()
-                                .w_fill();
+                                .w(input_w)
+                                .response();
+                            handle_input_drag(ui, &search_resp, &mut self.input_press_origin);
                             if self.store_ui.search_query != prev_sq
                                 && !self.store_ui.search_query.trim().is_empty()
                             {
                                 self.store_ui.selected_plugin_id = None;
                             }
 
+                            ui.row().w_fill().h_fill().drag_window().children(|_| {});
+
+                            self.render_main_detach_button(ui, waker.clone());
                             self.render_main_pin_button(ui);
                             let (_, logo_resp) = ui
                                 .row()
@@ -3237,7 +4850,8 @@ impl App for RToolsApp {
                                     }
                                 });
 
-                            ui.spacer();
+                            ui.row().w_fill().h_fill().drag_window().children(|_| {});
+                            self.render_main_detach_button(ui, waker.clone());
                             self.render_main_pin_button(ui);
                             let close_resp = ui
                                 .button("")
@@ -3269,76 +4883,10 @@ impl App for RToolsApp {
                         self.render_dynamic_plugin(idx, ui);
                     }
                     ViewMode::Store => {
-                        self.render_store(ui);
+                        self.render_store_body(ui, None);
                     }
                     ViewMode::Settings => {
-                        let act = self.settings_view.render(
-                            ui,
-                            &mut self.settings,
-                            &self.logo_bitmap,
-                            self.app_index.count(),
-                            self.app_index.is_scanning(),
-                            &self.dynamic_plugins,
-                            &self.store_settings.mirror_prefix,
-                            waker.clone(),
-                        );
-                        if act.hotkey_changed {
-                            self.want_hotkey_reload = true;
-                        }
-                        if act.theme_changed {
-                            ui.request_repaint();
-                        }
-                        if act.dirs_changed {
-                            self.app_index.set_custom_dirs(
-                                self.settings.custom_scan_dirs.clone(),
-                                waker.clone(),
-                            );
-                        }
-                        if act.local_launch_changed {
-                            self.app_index.set_local_launch(
-                                self.settings.local_launch_enabled,
-                                self.settings.local_launch_items.clone(),
-                                waker.clone(),
-                            );
-                            self.invalidate_grid();
-                        }
-                        if act.float_ball_changed {
-                            self.want_sync_float_ball = true;
-                            ui.waker().wake();
-                        }
-                        if act.reset_float_ball_pos {
-                            self.want_reset_float_ball_pos = true;
-                            ui.waker().wake();
-                        }
-                        if act.super_panel_changed {
-                            self.want_sync_mouse_hook = true;
-                            ui.waker().wake();
-                        }
-                        if act.preview_super_panel {
-                            let (cx, cy) = win_util::cursor_pos().unwrap_or((600, 400));
-                            self.want_open_super_panel = Some((cx, cy, None));
-                            ui.waker().wake();
-                        }
-                        if act.rescan_apps {
-                            self.app_index.trigger_rescan(waker.clone());
-                            self.show_toast("正在重新扫描系统与已安装应用…");
-                        }
-                        if act.plugins_toggled {
-                            self.invalidate_grid();
-                        }
-                        if let Some(pid) = act.open_store_plugin {
-                            self.store_ui.select_plugin(pid);
-                            self.mode = ViewMode::Store;
-                        } else if act.open_store {
-                            self.store_ui.selected_plugin_id = None;
-                            self.mode = ViewMode::Store;
-                        }
-                        if let Some(i) = act.open_dynamic {
-                            self.open_dynamic_plugin(i, "", None);
-                        }
-                        if let Some(m) = act.toast {
-                            self.show_toast(m);
-                        }
+                        self.render_settings_body(ui, waker.clone(), None);
                     }
                 }
 
