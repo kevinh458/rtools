@@ -8,3 +8,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.tmp
+.env
+.env.local
+.env.*.local

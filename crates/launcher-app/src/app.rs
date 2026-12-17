@@ -269,6 +269,8 @@ impl RToolsApp {
         let mut store_settings: StoreSettings = launcher_core::load_json("store_settings.json");
         if store_settings.registry_url.trim().is_empty()
             || store_settings.registry_url.contains("YOUR_GITHUB_USER")
+            || store_settings.registry_url
+                == "https://raw.githubusercontent.com/kevinh458/rtools-plugins/main/registry.json"
         {
             store_settings.registry_url = store::DEFAULT_REGISTRY_URL.to_string();
             let _ = launcher_core::save_json("store_settings.json", &store_settings);

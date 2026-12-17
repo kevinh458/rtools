@@ -6,9 +6,8 @@ use std::path::PathBuf;
 
 use crate::plugin::{DynamicFeatureSpec, DynamicPluginManifest, InstalledDynamicPlugin};
 
-/// Default free registry URL (official RTools community plugins repository).
-pub const DEFAULT_REGISTRY_URL: &str =
-    "https://raw.githubusercontent.com/kevinh458/rtools-plugins/main/registry.json";
+/// Default free registry URL (Cloudflare Pages direct CDN, synced automatically by GitHub Actions).
+pub const DEFAULT_REGISTRY_URL: &str = "https://rtools-plugins.pages.dev/registry.json";
 
 /// GitHub repository for RTools main application releases (`owner/repo`).
 pub const APP_GITHUB_REPO: &str = "kevinh458/rtools";
