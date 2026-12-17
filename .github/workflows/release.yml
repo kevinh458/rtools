@@ -148,3 +148,142 @@ jobs:
             dist/*-setup.exe
             dist/*-portable.zip
             dist/SHA256SUMS.txt
+
+      - name: Optional sync to Cloudflare Pages (direct CN mirror)
+        if: steps.meta.outputs.publish == 'true'
+        shell: pwsh
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CF_PAGES_PROJECT: ${{ vars.CF_PAGES_PROJECT || 'rtools-releases' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN) -or [string]::IsNullOrWhiteSpace($env:CLOUDFLARE_ACCOUNT_ID)) {
+            Write-Host "Cloudflare Pages secrets not set; skipping optional CN direct mirror deploy."
+            exit 0
+          }
+
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $repo = "${{ github.repository }}"
+          $project = if ([string]::IsNullOrWhiteSpace($env:CF_PAGES_PROJECT)) { "rtools-releases" } else { $env:CF_PAGES_PROJECT }
+          $baseUrl = "https://$project.pages.dev"
+
+          $setupFile = "RTools-$tag-windows-x64-setup.exe"
+          $portableFile = "RTools-$tag-windows-x64-portable.zip"
+          $setupSrc = Join-Path "dist" $setupFile
+          $portableSrc = Join-Path "dist" $portableFile
+          $sumsSrc = Join-Path "dist" "SHA256SUMS.txt"
+
+          $pagesDir = Join-Path $PWD "pages_dist"
+          $relDir = Join-Path $pagesDir "releases\$tag"
+          if (Test-Path $pagesDir) { Remove-Item $pagesDir -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $relDir | Out-Null
+
+          Copy-Item $setupSrc (Join-Path $relDir $setupFile) -Force
+          Copy-Item $portableSrc (Join-Path $relDir $portableFile) -Force
+          if (Test-Path $sumsSrc) {
+            Copy-Item $sumsSrc (Join-Path $relDir "SHA256SUMS.txt") -Force
+          }
+
+          $setupSha = (Get-FileHash -Algorithm SHA256 -Path $setupSrc).Hash.ToLowerInvariant()
+          $portableSha = (Get-FileHash -Algorithm SHA256 -Path $portableSrc).Hash.ToLowerInvariant()
+          $setupSizeMb = [math]::Round((Get-Item $setupSrc).Length / 1MB, 2)
+          $portableSizeMb = [math]::Round((Get-Item $portableSrc).Length / 1MB, 2)
+
+          $releaseName = "RTools $tag"
+          $releaseNotes = ""
+          $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $ghUrl = "https://github.com/$repo/releases/tag/$tag"
+          try {
+            $ghRaw = gh release view $tag --repo $repo --json body,name,publishedAt,url 2>$null
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($ghRaw)) {
+              $ghMeta = $ghRaw | ConvertFrom-Json
+              if ($ghMeta.name) { $releaseName = [string]$ghMeta.name }
+              if ($ghMeta.body) { $releaseNotes = ([string]$ghMeta.body).Trim() }
+              if ($ghMeta.publishedAt) { $publishedAt = [string]$ghMeta.publishedAt }
+              if ($ghMeta.url) { $ghUrl = [string]$ghMeta.url }
+            }
+          } catch {
+            Write-Host "Note: could not read GitHub release notes, using defaults: $_"
+          }
+
+          $setupUrl = "$baseUrl/releases/$tag/$setupFile"
+          $portableUrl = "$baseUrl/releases/$tag/$portableFile"
+
+          $manifest = [ordered]@{
+            version         = $ver
+            tag_name        = $tag
+            name            = $releaseName
+            notes           = $releaseNotes
+            html_url        = "$baseUrl/"
+            github_url      = $ghUrl
+            published_at    = $publishedAt
+            setup_url       = $setupUrl
+            setup_sha256    = $setupSha
+            portable_url    = $portableUrl
+            portable_sha256 = $portableSha
+          }
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $manifestJson = ($manifest | ConvertTo-Json -Depth 5) + "`n"
+          [System.IO.File]::WriteAllText((Join-Path $pagesDir "latest.json"), $manifestJson, $utf8NoBom)
+
+          $notesEsc = [System.Net.WebUtility]::HtmlEncode($releaseNotes)
+          $indexHtml = @"
+          <!doctype html>
+          <html lang="zh-CN">
+          <head>
+            <meta charset="utf-8" />
+            <meta name="viewport" content="width=device-width, initial-scale=1" />
+            <title>RTools $tag 下载（国内直连）</title>
+            <style>
+              body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #0f1117; color: #e6edf3; padding: 32px 16px; }
+              .card { max-width: 720px; margin: 0 auto; background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 28px; }
+              h1 { margin: 0 0 8px; font-size: 24px; }
+              .meta { color: #8b949e; font-size: 14px; margin-bottom: 20px; }
+              .btns { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+              a.btn { display: inline-block; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: 600; font-size: 14px; }
+              a.primary { background: #2f81f7; color: #fff; }
+              a.secondary { background: #21262d; color: #e6edf3; border: 1px solid #30363d; }
+              pre { background: #0d1117; border: 1px solid #30363d; border-radius: 8px; padding: 14px; overflow-x: auto; font-size: 13px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; }
+              .sha { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; color: #8b949e; }
+            </style>
+          </head>
+          <body>
+            <div class="card">
+              <h1>RTools $tag</h1>
+              <div class="meta">发布时间：$publishedAt · Cloudflare CDN 直连镜像</div>
+              <div class="btns">
+                <a class="btn primary" href="$setupUrl">下载安装版 Setup (${setupSizeMb} MB)</a>
+                <a class="btn secondary" href="$portableUrl">下载便携版 ZIP (${portableSizeMb} MB)</a>
+                <a class="btn secondary" href="$ghUrl" target="_blank" rel="noreferrer">GitHub Release</a>
+              </div>
+              <div class="sha">Setup SHA-256: $setupSha<br/>Portable SHA-256: $portableSha</div>
+              <h3>更新说明</h3>
+              <pre>$notesEsc</pre>
+            </div>
+          </body>
+          </html>
+          "@
+          [System.IO.File]::WriteAllText((Join-Path $pagesDir "index.html"), $indexHtml, $utf8NoBom)
+
+          $headers = @"
+          /latest.json
+            Cache-Control: no-cache, max-age=0
+            Access-Control-Allow-Origin: *
+
+          /index.html
+            Cache-Control: no-cache, max-age=0
+
+          /releases/*
+            Cache-Control: public, max-age=31536000, immutable
+          "@
+          # Strip leading indentation on each line for Cloudflare Pages _headers syntax
+          $headersClean = ($headers -split "`r?`n" | ForEach-Object { $_ -replace '^          ', '' }) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path $pagesDir "_headers"), ($headersClean + "`n"), $utf8NoBom)
+
+          npx --yes wrangler pages deploy $pagesDir --project-name="$project" --branch=main --commit-dirty=true
+          if ($LASTEXITCODE -ne 0) {
+            throw "Wrangler Pages deploy failed with exit code $LASTEXITCODE"
+          }

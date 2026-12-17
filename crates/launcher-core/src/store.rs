@@ -9,6 +9,9 @@ use crate::plugin::{DynamicFeatureSpec, DynamicPluginManifest, InstalledDynamicP
 /// Default free registry URL (Cloudflare Pages direct CDN, synced automatically by GitHub Actions).
 pub const DEFAULT_REGISTRY_URL: &str = "https://rtools-plugins.pages.dev/registry.json";
 
+/// Default Cloudflare Pages manifest URL for RTools main application releases (direct CN CDN).
+pub const DEFAULT_APP_RELEASE_URL: &str = "https://rtools-releases.pages.dev/latest.json";
+
 /// GitHub repository for RTools main application releases (`owner/repo`).
 pub const APP_GITHUB_REPO: &str = "kevinh458/rtools";
 
@@ -75,7 +78,7 @@ pub struct RemoteRegistry {
     pub plugins: Vec<RemotePluginEntry>,
 }
 
-/// Information about the latest RTools application release from GitHub Releases.
+/// Information about the latest RTools application release (from Cloudflare Pages CDN or GitHub Releases).
 #[derive(Debug, Clone)]
 pub struct AppReleaseInfo {
     pub version: String,
@@ -84,9 +87,35 @@ pub struct AppReleaseInfo {
     pub notes: String,
     pub html_url: String,
     pub setup_url: Option<String>,
+    pub setup_sha256: Option<String>,
     pub portable_url: Option<String>,
+    pub portable_sha256: Option<String>,
     pub published_at: String,
     pub has_update: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StaticReleaseManifest {
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    setup_url: Option<String>,
+    #[serde(default)]
+    setup_sha256: Option<String>,
+    #[serde(default)]
+    portable_url: Option<String>,
+    #[serde(default)]
+    portable_sha256: Option<String>,
+    #[serde(default)]
+    published_at: String,
 }
 
 /// Parses a SemVer-like version string (e.g. `"v1.2.3"`, `"0.2.0-beta.1"`) into
@@ -173,15 +202,22 @@ fn http_get_with_fallback(
 ) -> Result<ureq::Response, String> {
     let mut candidates: Vec<String> = Vec::new();
     let custom = mirror_prefix.trim();
-    if !custom.is_empty() {
-        candidates.push(apply_mirror_prefix(url, custom));
-        candidates.push(url.to_string());
-    } else {
-        candidates.push(url.to_string());
-        if is_github_raw_or_release_url(url) {
+    if is_github_raw_or_release_url(url) {
+        if !custom.is_empty() {
+            candidates.push(apply_mirror_prefix(url, custom));
+            candidates.push(url.to_string());
+        } else {
+            candidates.push(url.to_string());
             for &m in FALLBACK_GITHUB_MIRRORS {
                 candidates.push(apply_mirror_prefix(url, m));
             }
+        }
+    } else {
+        // Non-GitHub direct CDN URLs (e.g. Cloudflare Pages): try direct first so a GitHub-only
+        // mirror prefix does not break or stall direct downloads.
+        candidates.push(url.to_string());
+        if !custom.is_empty() {
+            candidates.push(apply_mirror_prefix(url, custom));
         }
     }
 
@@ -375,26 +411,69 @@ pub fn install_remote_plugin(
     })
 }
 
-/// Checks GitHub Releases for the latest RTools desktop release.
-/// Returns `Ok(None)` if the repository has not published any release yet (HTTP 404).
-pub fn check_latest_app_release(current_version: &str) -> Result<Option<AppReleaseInfo>, String> {
-    let api_url = format!("https://api.github.com/repos/{APP_GITHUB_REPO}/releases/latest");
-    let resp = match ureq::get(&api_url)
-        .set("User-Agent", &format!("RTools/{current_version}"))
-        .set("Accept", "application/vnd.github+json")
-        .timeout(std::time::Duration::from_secs(10))
-        .call()
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(404, _)) => return Ok(None),
-        Err(e) => return Err(format!("检查更新失败: {e}")),
-    };
+fn non_empty_opt(v: Option<String>) -> Option<String> {
+    v.and_then(|s| {
+        let t = s.trim();
+        if t.is_empty() {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    })
+}
 
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("读取更新信息失败: {e}"))?;
+fn parse_static_release_manifest(
+    body: &str,
+    current_version: &str,
+) -> Result<Option<AppReleaseInfo>, String> {
+    let manifest: StaticReleaseManifest =
+        serde_json::from_str(body).map_err(|e| format!("解析更新清单 latest.json 失败: {e}"))?;
+    let raw_ver = if !manifest.version.trim().is_empty() {
+        manifest.version.trim()
+    } else {
+        manifest.tag_name.trim()
+    };
+    let version = raw_ver.trim_start_matches(['v', 'V']).to_string();
+    if version.is_empty() {
+        return Ok(None);
+    }
+    let tag_name = if manifest.tag_name.trim().is_empty() {
+        format!("v{version}")
+    } else {
+        manifest.tag_name.trim().to_string()
+    };
+    let name = if manifest.name.trim().is_empty() {
+        format!("RTools {tag_name}")
+    } else {
+        manifest.name.trim().to_string()
+    };
+    let html_url = if manifest.html_url.trim().is_empty() {
+        "https://rtools-releases.pages.dev/".to_string()
+    } else {
+        manifest.html_url.trim().to_string()
+    };
+    let has_update = is_newer_version(current_version, &version);
+    Ok(Some(AppReleaseInfo {
+        version,
+        tag_name,
+        name,
+        notes: manifest.notes.trim().to_string(),
+        html_url,
+        setup_url: non_empty_opt(manifest.setup_url),
+        setup_sha256: non_empty_opt(manifest.setup_sha256),
+        portable_url: non_empty_opt(manifest.portable_url),
+        portable_sha256: non_empty_opt(manifest.portable_sha256),
+        published_at: manifest.published_at.trim().to_string(),
+        has_update,
+    }))
+}
+
+fn parse_github_release_json(
+    body: &str,
+    current_version: &str,
+) -> Result<Option<AppReleaseInfo>, String> {
     let json: serde_json::Value =
-        serde_json::from_str(&body).map_err(|e| format!("解析 Release JSON 失败: {e}"))?;
+        serde_json::from_str(body).map_err(|e| format!("解析 Release JSON 失败: {e}"))?;
 
     let tag_name = json
         .get("tag_name")
@@ -459,17 +538,90 @@ pub fn check_latest_app_release(current_version: &str) -> Result<Option<AppRelea
         notes,
         html_url,
         setup_url,
+        setup_sha256: None,
         portable_url,
+        portable_sha256: None,
         published_at,
         has_update,
     }))
 }
 
-/// Downloads a remote installer asset into `%TEMP%\RTools-Update\<filename>`.
+fn check_static_release_manifest(
+    url: &str,
+    current_version: &str,
+) -> Result<Option<AppReleaseInfo>, String> {
+    let resp = match ureq::get(url)
+        .set("User-Agent", &format!("RTools/{current_version}"))
+        .set("Cache-Control", "no-cache")
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(e) => return Err(format!("拉取 Cloudflare 更新清单失败: {e}")),
+    };
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("读取更新清单失败: {e}"))?;
+    parse_static_release_manifest(&body, current_version)
+}
+
+/// Checks for the latest RTools desktop release.
+/// Prefers the Cloudflare Pages direct CDN manifest (`latest.json`) so users in mainland China
+/// can check and download updates without GitHub API rate limits or proxies, and automatically
+/// falls back to the GitHub Releases API if the static manifest is unavailable.
+pub fn check_latest_app_release(current_version: &str) -> Result<Option<AppReleaseInfo>, String> {
+    let cf_err = match check_static_release_manifest(DEFAULT_APP_RELEASE_URL, current_version) {
+        Ok(Some(info)) => return Ok(Some(info)),
+        Ok(None) => None,
+        Err(e) => Some(e),
+    };
+
+    let api_url = format!("https://api.github.com/repos/{APP_GITHUB_REPO}/releases/latest");
+    let resp = match ureq::get(&api_url)
+        .set("User-Agent", &format!("RTools/{current_version}"))
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(10))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(404, _)) => return Ok(None),
+        Err(e) => {
+            if let Some(primary) = cf_err {
+                return Err(format!("检查更新失败: {primary}；GitHub 回退失败: {e}"));
+            }
+            return Err(format!("检查更新失败: {e}"));
+        }
+    };
+
+    let body = resp
+        .into_string()
+        .map_err(|e| format!("读取更新信息失败: {e}"))?;
+    parse_github_release_json(&body, current_version)
+}
+
+fn verify_sha256_bytes(bytes: &[u8], expected_sha256: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected_sha256.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected.to_ascii_lowercase() {
+        return Err(format!(
+            "安装包 SHA-256 校验失败！预期 {expected}，实际 {actual}"
+        ));
+    }
+    Ok(())
+}
+
+/// Downloads a remote installer asset into `%TEMP%\RTools-Update\<filename>`,
+/// verifying SHA-256 integrity when `expected_sha256` is provided.
 pub fn download_app_installer(
     url: &str,
     filename: &str,
     mirror_prefix: &str,
+    expected_sha256: Option<&str>,
 ) -> Result<PathBuf, String> {
     let resp = http_get_with_fallback(url, mirror_prefix, 120, false)
         .map_err(|e| format!("下载安装包失败: {e}"))?;
@@ -485,6 +637,8 @@ pub fn download_app_installer(
     {
         return Err("下载的安装包无效（可能被网络代理拦截），请尝试在浏览器中下载".to_string());
     }
+
+    verify_sha256_bytes(&bytes, expected_sha256)?;
 
     let dir = std::env::temp_dir().join("RTools-Update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新临时目录失败: {e}"))?;
@@ -554,5 +708,48 @@ mod tests {
         assert!(!satisfies_version_range("0.2.1", ">=0.2.2"));
         assert!(!satisfies_version_range("0.3.0", ">=0.2.2, <0.3.0"));
         assert!(satisfies_version_range("0.2.2", "=0.2.2"));
+    }
+
+    #[test]
+    fn static_release_manifest_parsing_works() {
+        let raw = r#"{
+            "version": "0.2.6",
+            "tag_name": "v0.2.6",
+            "name": "RTools v0.2.6",
+            "notes": "支持 Cloudflare CDN 直连更新",
+            "html_url": "https://rtools-releases.pages.dev/",
+            "published_at": "2026-12-17T08:00:00Z",
+            "setup_url": "https://rtools-releases.pages.dev/releases/v0.2.6/RTools-v0.2.6-windows-x64-setup.exe",
+            "setup_sha256": "abcdef0123456789",
+            "portable_url": "https://rtools-releases.pages.dev/releases/v0.2.6/RTools-v0.2.6-windows-x64-portable.zip",
+            "portable_sha256": "9876543210fedcba"
+        }"#;
+        let info = parse_static_release_manifest(raw, "0.2.5")
+            .unwrap()
+            .expect("should parse release");
+        assert_eq!(info.version, "0.2.6");
+        assert_eq!(info.tag_name, "v0.2.6");
+        assert!(info.has_update);
+        assert_eq!(info.setup_sha256.as_deref(), Some("abcdef0123456789"));
+        assert_eq!(info.portable_sha256.as_deref(), Some("9876543210fedcba"));
+
+        let same = parse_static_release_manifest(raw, "0.2.6")
+            .unwrap()
+            .expect("should parse release");
+        assert!(!same.has_update);
+    }
+
+    #[test]
+    fn installer_sha256_verification_works() {
+        let payload = b"MZ-rtools-installer";
+        let mut hasher = Sha256::new();
+        hasher.update(payload);
+        let digest = format!("{:x}", hasher.finalize());
+
+        assert!(verify_sha256_bytes(payload, None).is_ok());
+        assert!(verify_sha256_bytes(payload, Some("")).is_ok());
+        assert!(verify_sha256_bytes(payload, Some(&digest)).is_ok());
+        assert!(verify_sha256_bytes(payload, Some(&digest.to_uppercase())).is_ok());
+        assert!(verify_sha256_bytes(payload, Some("0000")).is_err());
     }
 }

@@ -138,7 +138,7 @@ impl SettingsViewState {
             return;
         }
         self.update_checking = true;
-        self.update_status = "正在检查 GitHub Releases 最新版本…".to_string();
+        self.update_status = "正在检查最新版本…".to_string();
         let tx = self.update_tx.clone();
         let current = env!("CARGO_PKG_VERSION").to_string();
         std::thread::spawn(move || {
@@ -155,6 +155,7 @@ impl SettingsViewState {
         url: String,
         filename: String,
         mirror_prefix: String,
+        expected_sha256: Option<String>,
         waker: Option<Waker>,
     ) {
         if self.update_downloading {
@@ -164,7 +165,12 @@ impl SettingsViewState {
         self.update_status = format!("正在下载安装包 {filename} …");
         let tx = self.update_tx.clone();
         std::thread::spawn(move || {
-            let res = store::download_app_installer(&url, &filename, &mirror_prefix);
+            let res = store::download_app_installer(
+                &url,
+                &filename,
+                &mirror_prefix,
+                expected_sha256.as_deref(),
+            );
             let _ = tx.send(UpdateBgEvent::Downloaded(res));
             if let Some(w) = waker {
                 w.wake();
@@ -211,7 +217,7 @@ impl SettingsViewState {
                 UpdateBgEvent::Checked(Ok(None)) => {
                     self.update_checking = false;
                     self.update_status = format!(
-                        "当前版本 v{}（GitHub 尚未发布正式 Release）",
+                        "当前版本 v{}（尚未发布正式 Release）",
                         env!("CARGO_PKG_VERSION")
                     );
                 }
@@ -2144,7 +2150,7 @@ impl SettingsViewState {
 
         // Software update card
         let mut do_check = false;
-        let mut do_download: Option<(String, String)> = None;
+        let mut do_download: Option<(String, String, Option<String>)> = None;
         let mut open_url: Option<String> = None;
 
         ui.column()
@@ -2204,10 +2210,11 @@ impl SettingsViewState {
                                 && !self.update_downloading
                             {
                                 let fname = format!("RTools-v{}-windows-x64-setup.exe", rel.version);
-                                do_download = Some((setup_url.clone(), fname));
+                                do_download =
+                                    Some((setup_url.clone(), fname, rel.setup_sha256.clone()));
                             }
                         }
-                        if ui.button("打开 Release 页面").outline().small().clicked() {
+                        if ui.button("打开下载页面").outline().small().clicked() {
                             open_url = Some(rel.html_url.clone());
                         }
                     });
@@ -2217,8 +2224,8 @@ impl SettingsViewState {
         if do_check {
             self.trigger_update_check(waker.clone());
         }
-        if let Some((url, fname)) = do_download {
-            self.trigger_download_installer(url, fname, mirror_prefix.to_string(), waker);
+        if let Some((url, fname, sha256)) = do_download {
+            self.trigger_download_installer(url, fname, mirror_prefix.to_string(), sha256, waker);
         }
         if let Some(url) = open_url {
             let _ = win_util::shell_open(&url);
