@@ -54,6 +54,7 @@ pub struct SettingsActions {
     pub dirs_changed: bool,
     pub local_launch_changed: bool,
     pub float_ball_changed: bool,
+    pub reset_float_ball_pos: bool,
     pub super_panel_changed: bool,
     pub preview_super_panel: bool,
     pub rescan_apps: bool,
@@ -514,13 +515,19 @@ impl SettingsViewState {
                             .text_color(t.muted_foreground)
                             .tooltip("在桌面显示可自由拖动的置顶悬浮球：单击呼出/隐藏搜索框，右键打开超级面板");
                     });
+                    if settings.float_ball_enabled
+                        && ui.button("重置位置").outline().small().clicked()
+                    {
+                        act.reset_float_ball_pos = true;
+                        act.toast = Some("已将悬浮球复位到主屏幕右侧".to_string());
+                    }
                     let prev = settings.float_ball_enabled;
                     ui.switch(&mut settings.float_ball_enabled, "");
                     if settings.float_ball_enabled != prev {
                         let _ = settings.save();
                         act.float_ball_changed = true;
                         act.toast = Some(if settings.float_ball_enabled {
-                            "已开启桌面悬浮球（可自由拖动，单击呼出搜索框）".to_string()
+                            "已开启桌面悬浮球（显示在屏幕右侧，可自由拖动，单击呼出搜索框）".to_string()
                         } else {
                             "已关闭桌面悬浮球".to_string()
                         });

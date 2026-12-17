@@ -1,7 +1,7 @@
 use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use cpui::{
-    Align, App, AppControl, Bitmap, Color, CursorIcon, IconName, Key, Options, Shortcut, Ui, Waker,
-    Window,
+    Align, App, AppControl, Bitmap, Color, CursorIcon, IconName, Key, Monitor, Options, Shortcut,
+    Ui, Waker, Window,
 };
 use cpui_desktop::{
     Event as HotkeyEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
@@ -9,6 +9,7 @@ use cpui_desktop::{
 use launcher_core::app_scanner::{AppEntry, AppIndex};
 use launcher_core::fuzzy::SearchTokens;
 use launcher_core::icon_util;
+use launcher_core::panel::{HostToPanelMsg, PanelEffect, PanelSession};
 use launcher_core::plugin::{ContentMatcher, DynamicQueryItem, InstalledDynamicPlugin};
 use launcher_core::settings::{
     AccentPreset, AppSettings, AppearanceMode, HotkeyPreset, ShowAnimationMode, WindowPlaceMode,
@@ -18,11 +19,13 @@ use launcher_core::win_util;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use crate::panel_ui::PanelUiState;
 use crate::settings_ui::{SettingsTab, SettingsViewState};
 use crate::store_ui::StoreUiState;
 use crate::super_panel::{
     FLOAT_BALL_SIZE, FloatBallState, SUPER_PANEL_H, SUPER_PANEL_W, SuperPanelState,
-    float_ball_window, super_panel_window,
+    default_float_ball_pos, default_float_ball_pos_in_rect, float_ball_window,
+    is_float_ball_pos_in_rect, is_float_ball_pos_visible, super_panel_window,
 };
 use crate::{rtools_dark_theme, rtools_light_theme, to_cpui_appearance};
 
@@ -178,12 +181,14 @@ pub struct RToolsApp {
 
     // Floating Ball & Super Panel orchestration flags
     want_sync_float_ball: bool,
+    want_reset_float_ball_pos: bool,
     want_sync_mouse_hook: bool,
     want_open_super_panel: Option<(i32, i32, Option<String>)>,
     want_hide_super_panel: bool,
     want_toggle_main_from_ball: bool,
     want_show_main_from_panel: bool,
     want_open_plugin_from_panel: Option<String>,
+    cached_monitors: Vec<Monitor>,
 
     // Native HWND & silky show/hide state
     main_hwnd: Option<isize>,
@@ -219,13 +224,17 @@ pub struct RToolsApp {
     settings_tokens: SearchTokens,
     rescan_tokens: SearchTokens,
 
-    // External dynamic plugins (both list-mode JSON-RPC and window-mode CPUI GUI)
+    // External dynamic plugins (list JSON-RPC, persistent host-rendered panel, and standalone window)
     dynamic_plugins: Vec<InstalledDynamicPlugin>,
     dynamic_tokens: Vec<SearchTokens>,
     dynamic_version: u64,
     dynamic_items: Vec<DynamicQueryItem>,
     dynamic_selected: usize,
     dynamic_last_query: String,
+    panel_session: Option<PanelSession>,
+    panel_ui: PanelUiState,
+    panel_last_query: String,
+    panel_waker: Option<Waker>,
 
     // Current view in main window
     mode: ViewMode,
@@ -332,12 +341,14 @@ impl RToolsApp {
             applied_accent,
             applied_appearance,
             want_sync_float_ball: true,
+            want_reset_float_ball_pos: false,
             want_sync_mouse_hook: true,
             want_open_super_panel: None,
             want_hide_super_panel: false,
             want_toggle_main_from_ball: false,
             want_show_main_from_panel: false,
             want_open_plugin_from_panel: None,
+            cached_monitors: Vec::new(),
             main_hwnd: None,
             main_pinned: false,
             last_window_height: 460.0,
@@ -370,6 +381,10 @@ impl RToolsApp {
             dynamic_items: Vec::new(),
             dynamic_selected: 0,
             dynamic_last_query: String::new(),
+            panel_session: None,
+            panel_ui: PanelUiState::new(),
+            panel_last_query: String::new(),
+            panel_waker: None,
             mode: ViewMode::Home,
             store_settings,
             remote_registry: None,
@@ -493,6 +508,31 @@ impl RToolsApp {
             return;
         }
 
+        if dp.manifest.is_panel_mode() {
+            self.leave_current_plugin();
+            let dark_mode = !matches!(self.settings.appearance, AppearanceMode::Light);
+            match PanelSession::spawn(
+                &dp.manifest.id,
+                &dp.manifest.name,
+                &dp.exe_path,
+                &dp.dir,
+                initial_query,
+                dark_mode,
+                self.panel_waker.clone(),
+            ) {
+                Ok(sess) => {
+                    self.mode = ViewMode::DynamicPlugin(idx);
+                    self.sub_query = initial_query.to_string();
+                    self.panel_last_query = initial_query.to_string();
+                    self.panel_ui.reset();
+                    self.panel_session = Some(sess);
+                    self.want_focus_input = true;
+                }
+                Err(e) => self.show_toast(e),
+            }
+            return;
+        }
+
         self.leave_current_plugin();
         self.mode = ViewMode::DynamicPlugin(idx);
         self.sub_query = initial_query.to_string();
@@ -524,6 +564,11 @@ impl RToolsApp {
     }
 
     fn leave_current_plugin(&mut self) {
+        if let Some(mut sess) = self.panel_session.take() {
+            sess.shutdown();
+        }
+        self.panel_ui.reset();
+        self.panel_last_query.clear();
         self.mode = ViewMode::Home;
         self.sub_query.clear();
         self.query.clear();
@@ -549,11 +594,33 @@ impl RToolsApp {
         }
     }
 
+    fn resolve_safe_float_ball_pos(&self) -> Option<(f32, f32)> {
+        if !self.cached_monitors.is_empty() {
+            if let Some(pos) = self.settings.float_ball_pos
+                && is_float_ball_pos_visible(pos, &self.cached_monitors)
+            {
+                return Some(pos);
+            }
+            return default_float_ball_pos(&self.cached_monitors);
+        }
+
+        // Cold-start fallback before the main window has rendered its first frame:
+        // convert physical Win32 work area to logical pixels using desktop DPI scale.
+        let (wx, wy, ww, wh) = win_util::cursor_monitor_work_area_logical()?;
+        if let Some(pos) = self.settings.float_ball_pos
+            && is_float_ball_pos_in_rect(pos, wx, wy, ww, wh)
+        {
+            return Some(pos);
+        }
+        Some(default_float_ball_pos_in_rect(wx, wy, ww, wh))
+    }
+
     fn sync_float_ball_window(&mut self, app: &mut AppControl<'_>) {
         let fb = float_ball_window();
         let is_open = app.windows().contains(&fb);
         if self.settings.float_ball_enabled {
             if !is_open {
+                self.float_ball = FloatBallState::new();
                 let mut opts = Options::new("RTools 悬浮球")
                     .size(FLOAT_BALL_SIZE, FLOAT_BALL_SIZE)
                     .decorations(false)
@@ -562,12 +629,8 @@ impl RToolsApp {
                     .skip_taskbar(true)
                     .resizable(false)
                     .focused(false);
-                if let Some((x, y)) = self.settings.float_ball_pos {
+                if let Some((x, y)) = self.resolve_safe_float_ball_pos() {
                     opts = opts.position(x, y);
-                } else if let Some((mx, my, mw, mh)) = win_util::cursor_monitor_work_area() {
-                    let px = (mx + mw - 88).max(mx + 16) as f32;
-                    let py = (my + mh - 180).max(my + 48) as f32;
-                    opts = opts.position(px, py);
                 }
                 app.open_window(fb, opts);
             } else if !app.is_window_visible(fb) {
@@ -1043,7 +1106,13 @@ impl RToolsApp {
             }
             ViewMode::Settings => 600.0,
             ViewMode::Store => 600.0,
-            ViewMode::DynamicPlugin(_) => 576.0,
+            ViewMode::DynamicPlugin(_) => self
+                .panel_session
+                .as_ref()
+                .and_then(|s| s.view.as_ref())
+                .and_then(|v| v.preferred_height)
+                .map(|h| h.clamp(360.0, 660.0))
+                .unwrap_or(576.0),
         }
     }
 
@@ -1509,7 +1578,81 @@ impl RToolsApp {
         }
     }
 
+    fn apply_panel_effects(&mut self, effects: Vec<PanelEffect>, ui: &mut Ui<'_>) {
+        for eff in effects {
+            if let Some(msg) = eff.toast {
+                self.show_toast(msg);
+            }
+            if let Some(text) = eff.copy_text {
+                ui.copy_text(&text);
+                self.last_consumed_clip_seq = win_util::clipboard_sequence_number();
+            }
+            if let Some(url) = eff.open_url {
+                let _ = win_util::shell_open(&url);
+            }
+            if let Some(path) = eff.reveal_path {
+                let _ = win_util::reveal_in_explorer(&path);
+            }
+            if let Some(sq) = eff.set_sub_query {
+                self.sub_query = sq.clone();
+                self.panel_last_query = sq;
+            }
+            if eff.toggle_theme {
+                self.settings.appearance = match self.settings.appearance {
+                    AppearanceMode::Light => AppearanceMode::Dark,
+                    _ => AppearanceMode::Light,
+                };
+                let _ = self.settings.save();
+            }
+            if eff.close_plugin {
+                self.leave_current_plugin();
+                self.want_focus_input = true;
+            }
+            if eff.hide_window {
+                self.want_hide_window = true;
+            }
+        }
+    }
+
     fn render_dynamic_plugin(&mut self, idx: usize, ui: &mut Ui<'_>) {
+        if self.panel_session.is_some() {
+            if self.sub_query != self.panel_last_query {
+                self.panel_last_query = self.sub_query.clone();
+                if let Some(ref mut sess) = self.panel_session {
+                    sess.send(&HostToPanelMsg::QueryChange {
+                        query: self.sub_query.clone(),
+                    });
+                }
+            }
+
+            let view_opt = self.panel_session.as_ref().and_then(|s| s.view.clone());
+            let err_opt = self
+                .panel_session
+                .as_ref()
+                .and_then(|s| s.last_error.clone());
+
+            if let Some(view) = view_opt {
+                let mut outgoing = Vec::new();
+                self.panel_ui.render(ui, &view, &mut outgoing);
+                if let Some(ref mut sess) = self.panel_session {
+                    for msg in outgoing {
+                        sess.send(&msg);
+                    }
+                }
+            } else if let Some(err) = err_opt {
+                ui.column().fill().p(28).gap(8).items_center().children(|ui| {
+                    ui.text("轻量插件运行异常").font_semibold();
+                    ui.text(err).text_sm().muted();
+                });
+            } else {
+                ui.column().fill().p(32).gap(10).items_center().children(|ui| {
+                    ui.spinner();
+                    ui.text("正在加载轻量插件…").text_sm().muted();
+                });
+            }
+            return;
+        }
+
         if self.sub_query != self.dynamic_last_query {
             self.run_dynamic_query(idx);
         }
@@ -1614,6 +1757,23 @@ impl App for RToolsApp {
             self.want_sync_float_ball = false;
             self.sync_float_ball_window(app);
         }
+        if self.want_reset_float_ball_pos {
+            self.want_reset_float_ball_pos = false;
+            self.settings.float_ball_pos = None;
+            let _ = self.settings.save();
+            self.float_ball.request_reset_position();
+            if self.settings.float_ball_enabled {
+                let fb = float_ball_window();
+                if app.windows().contains(&fb) {
+                    // Close and re-open on the immediate follow-up `update` so the window
+                    // immediately relocates and repaints even if it was off-screen and idle.
+                    app.close_window(fb);
+                    self.want_sync_float_ball = true;
+                } else {
+                    self.sync_float_ball_window(app);
+                }
+            }
+        }
 
         // Poll global mouse hook for Super Panel activation
         if let Some(ref hook) = self.mouse_hook
@@ -1632,6 +1792,7 @@ impl App for RToolsApp {
                 app.hide_window(sp);
             }
         }
+        self.panel_waker = Some(app.waker());
         if let Some(pid) = self.want_open_plugin_from_panel.take()
             && let Some(idx) = self
                 .dynamic_plugins
@@ -1844,8 +2005,7 @@ impl App for RToolsApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         // Dispatch secondary windows: Floating Ball & Super Panel
         if ui.window() == float_ball_window() {
-            let hwnd = extract_hwnd(ui);
-            let act = self.float_ball.render(ui, &self.logo_bitmap, hwnd);
+            let act = self.float_ball.render(ui, &self.logo_bitmap);
             if let Some(pos) = act.pos_changed {
                 self.settings.float_ball_pos = Some(pos);
                 let _ = self.settings.save();
@@ -1913,6 +2073,11 @@ impl App for RToolsApp {
         {
             self.main_hwnd = Some(hwnd);
             win_util::configure_launcher_window(hwnd, true);
+        }
+
+        let cur_monitors = ui.monitors();
+        if !cur_monitors.is_empty() && self.cached_monitors.as_slice() != cur_monitors {
+            self.cached_monitors = cur_monitors.to_vec();
         }
 
         if let Some(pos) = ui.window_position() {
@@ -2091,8 +2256,31 @@ impl App for RToolsApp {
             }
         }
 
+        // Panel-mode dynamic plugin polling & pre-input keyboard capture
+        self.panel_waker = waker.clone();
+        if let Some(ref mut sess) = self.panel_session {
+            let effects = sess.poll();
+            if !effects.is_empty() {
+                self.apply_panel_effects(effects, ui);
+            }
+        }
+        if !self.want_hide_window
+            && matches!(self.mode, ViewMode::DynamicPlugin(_))
+            && let Some(view) = self.panel_session.as_ref().and_then(|s| s.view.clone())
+            && !view.capture_keys.is_empty()
+        {
+            let mut key_msgs = Vec::new();
+            PanelUiState::capture_pre_input_keys(ui, &view, &mut key_msgs);
+            if let Some(ref mut sess) = self.panel_session {
+                for m in key_msgs {
+                    sess.send(&m);
+                }
+            }
+        }
+
         // List-mode dynamic plugin keyboard navigation
         if !self.want_hide_window
+            && self.panel_session.is_none()
             && let ViewMode::DynamicPlugin(idx) = self.mode
             && !self.dynamic_items.is_empty()
         {
@@ -2315,20 +2503,55 @@ impl App for RToolsApp {
                                 self.want_focus_input = true;
                                 return;
                             }
-                            let resp = ui
-                                .text_input(&mut self.sub_query)
-                                .placeholder("输入关键词调用外部 Rust 插件…")
-                                .small()
-                                .w_fill()
-                                .response();
-                            if handle_input_drag(ui, &resp, &mut self.input_press_origin) {
-                                self.want_focus_input = true;
-                            }
-                            if !self.want_hide_window
-                                && (self.want_focus_input || !resp.focused())
-                            {
-                                ui.focus(&resp);
-                                self.want_focus_input = false;
+                            let panel_sub = self.panel_session.as_ref().map(|s| {
+                                s.view
+                                    .as_ref()
+                                    .map(|v| (v.uses_sub_input, v.sub_input_placeholder.clone()))
+                                    .unwrap_or((false, String::new()))
+                            });
+                            match panel_sub {
+                                Some((false, _)) => {
+                                    // Panel plugin manages its own internal inputs; leave top bar draggable.
+                                    ui.row().w_fill().h(36).drag_window().children(|_| {});
+                                    self.want_focus_input = false;
+                                }
+                                Some((true, placeholder)) => {
+                                    let ph = if placeholder.is_empty() {
+                                        "输入关键词过滤…".to_string()
+                                    } else {
+                                        placeholder
+                                    };
+                                    let resp = ui
+                                        .text_input(&mut self.sub_query)
+                                        .placeholder(ph)
+                                        .small()
+                                        .w_fill()
+                                        .response();
+                                    if handle_input_drag(ui, &resp, &mut self.input_press_origin) {
+                                        self.want_focus_input = true;
+                                    }
+                                    if !self.want_hide_window && self.want_focus_input {
+                                        ui.focus(&resp);
+                                        self.want_focus_input = false;
+                                    }
+                                }
+                                None => {
+                                    let resp = ui
+                                        .text_input(&mut self.sub_query)
+                                        .placeholder("输入关键词调用外部 Rust 插件…")
+                                        .small()
+                                        .w_fill()
+                                        .response();
+                                    if handle_input_drag(ui, &resp, &mut self.input_press_origin) {
+                                        self.want_focus_input = true;
+                                    }
+                                    if !self.want_hide_window
+                                        && (self.want_focus_input || !resp.focused())
+                                    {
+                                        ui.focus(&resp);
+                                        self.want_focus_input = false;
+                                    }
+                                }
                             }
                             self.render_main_pin_button(ui);
                             let close_resp = ui
@@ -2567,6 +2790,10 @@ impl App for RToolsApp {
                         }
                         if act.float_ball_changed {
                             self.want_sync_float_ball = true;
+                            ui.waker().wake();
+                        }
+                        if act.reset_float_ball_pos {
+                            self.want_reset_float_ball_pos = true;
                             ui.waker().wake();
                         }
                         if act.super_panel_changed {

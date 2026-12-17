@@ -260,7 +260,8 @@ pub struct DynamicPluginManifest {
     /// Optional plugin icon path (e.g. `"logo.png"`) or built-in icon key.
     #[serde(default)]
     pub icon: String,
-    /// Execution mode: `"list"` (default JSON-RPC list) or `"window"` (standalone CPUI GUI process).
+    /// Execution mode: `"list"` (default JSON-RPC list), `"panel"` (lightweight persistent
+    /// host-rendered declarative UI), or `"window"` (standalone CPUI GUI process).
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
@@ -276,6 +277,11 @@ impl DynamicPluginManifest {
     /// Returns `true` if this plugin runs as a standalone native GUI window process.
     pub fn is_window_mode(&self) -> bool {
         self.mode.trim().eq_ignore_ascii_case("window")
+    }
+
+    /// Returns `true` if this plugin runs as a lightweight persistent host-rendered panel.
+    pub fn is_panel_mode(&self) -> bool {
+        self.mode.trim().eq_ignore_ascii_case("panel")
     }
 
     /// Resolves declared content matchers for clipboard/input smart detection.

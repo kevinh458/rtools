@@ -14,8 +14,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetDC, GetMonitorInfoW, GetPixel, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITORINFOEXW, MonitorFromPoint, ReleaseDC,
+    EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel, HDC, HMONITOR,
+    LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint, ReleaseDC,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
@@ -31,9 +31,10 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    SendInput, SetActiveWindow, SetFocus, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MENU, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, GetFocus, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEINPUT, SendInput,
+    SetActiveWindow, SetFocus, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW,
@@ -41,12 +42,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
     HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
     MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
     TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
-    WindowFromPoint,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -416,6 +417,36 @@ pub fn cursor_monitor_work_area() -> Option<(i32, i32, i32, i32)> {
         let r = info.monitorInfo.rcWork;
         Some((r.left, r.top, r.right - r.left, r.bottom - r.top))
     }
+}
+
+/// Returns the current Windows desktop DPI scale factor (e.g. `1.0`, `1.25`, `1.5`, `2.0`).
+pub fn system_dpi_scale() -> f32 {
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return 1.0;
+        }
+        let dpi = GetDeviceCaps(hdc, LOGPIXELSX as i32);
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        if dpi > 0 {
+            (dpi as f32 / 96.0).clamp(1.0, 4.0)
+        } else {
+            1.0
+        }
+    }
+}
+
+/// Returns the cursor monitor's work area `(x, y, width, height)` in approximate logical pixels
+/// (suitable as a cold-start fallback before `cpui::Ui::monitors()` is available).
+pub fn cursor_monitor_work_area_logical() -> Option<(f32, f32, f32, f32)> {
+    let (mx, my, mw, mh) = cursor_monitor_work_area()?;
+    let scale = system_dpi_scale();
+    Some((
+        mx as f32 / scale,
+        my as f32 / scale,
+        mw as f32 / scale,
+        mh as f32 / scale,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1018,6 +1049,13 @@ pub fn sample_screen_pixel(x: i32, y: i32) -> Option<(u8, u8, u8)> {
 // ---------------------------------------------------------------------------
 // Low-Level Global Mouse Hook (WH_MOUSE_LL) for Super Panel
 // ---------------------------------------------------------------------------
+// For LongRightClick (uTools-style), we DEFER the initial `WM_RBUTTONDOWN` by swallowing it
+// immediately so the underlying desktop/window NEVER sees a right-button press (preventing
+// desktop icon selection, rubber-band drag capture, or instant right-down actions):
+//   - Released before `long_press_ms`: replay synthetic `[RIGHTDOWN, RIGHTUP]` (normal context menu).
+//   - Moved past drag threshold before `long_press_ms`: replay synthetic `RIGHTDOWN` at origin
+//     and forward `RIGHTUP` on release via the same FIFO replay worker (normal right-drag).
+//   - Held still for `long_press_ms`: emit Super Panel trigger and swallow the matching `RIGHTUP`.
 
 #[derive(Debug, Clone)]
 pub struct MouseTriggerEvent {
@@ -1026,16 +1064,97 @@ pub struct MouseTriggerEvent {
     pub fg_process: Option<String>,
 }
 
+const LLMHF_INJECTED: u32 = 0x0000_0001;
+const RTOOLS_INJECTED_MOUSE_EXTRA: usize = 0x5254_4F4F; // "RTOO"
+const RBTN_DRAG_THRESHOLD_PX: i32 = 8;
+
+/// Right-button defer/replay state machine.
+const RBTN_IDLE: u32 = 0;
+/// Swallowed initial `WM_RBUTTONDOWN`; waiting for timer, drag move, or early release.
+const RBTN_HOLDING: u32 = 1;
+/// Replayed synthetic `RIGHTDOWN` (user dragged or chorded); matching `WM_RBUTTONUP` will be
+/// queued to the same FIFO worker so DOWN always precedes UP.
+const RBTN_PASSTHROUGH: u32 = 2;
+/// Super Panel has already triggered; swallow the matching `WM_RBUTTONUP`.
+const RBTN_TRIGGERED: u32 = 3;
+
+#[derive(Debug, Clone, Copy)]
+enum MouseReplayCmd {
+    /// Normal short right-click: synthetic right-down + right-up.
+    RightClick,
+    /// Transition from deferred hold into real right-drag starting at `(ox, oy)` and returning to `(cx, cy)`.
+    RightDownAt { ox: i32, oy: i32, cx: i32, cy: i32 },
+    /// Matching right-up queued strictly after `RightDownAt` on the same FIFO worker.
+    RightUp,
+    /// Clean shutdown of the replay worker.
+    Quit,
+}
+
 /// `0 = Disabled`, `1 = MiddleClick`, `2 = LongRightClick`, `3 = XButton1`, `4 = XButton2`
 static MOUSE_HOOK_MODE: AtomicU32 = AtomicU32::new(0);
 static MOUSE_LONG_PRESS_MS: AtomicU32 = AtomicU32::new(300);
-static MOUSE_RBUTTON_DOWN: AtomicBool = AtomicBool::new(false);
+static MOUSE_RBTN_STATE: AtomicU32 = AtomicU32::new(RBTN_IDLE);
 static MOUSE_RBUTTON_GEN: AtomicU32 = AtomicU32::new(0);
-static MOUSE_SWALLOW_NEXT_RUP: AtomicBool = AtomicBool::new(false);
 static MOUSE_RDOWN_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static MOUSE_RDOWN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static MOUSE_HOOK_SINK: Mutex<Option<(Sender<MouseTriggerEvent>, cpui::Waker)>> = Mutex::new(None);
+static MOUSE_REPLAY_TX: Mutex<Option<Sender<MouseReplayCmd>>> = Mutex::new(None);
 static MOUSE_BLOCKED_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn make_mouse_input(flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: RTOOLS_INJECTED_MOUSE_EXTRA,
+            },
+        },
+    }
+}
+
+fn send_replay_cmd(cmd: MouseReplayCmd) {
+    if let Ok(guard) = MOUSE_REPLAY_TX.try_lock()
+        && let Some(ref tx) = *guard
+    {
+        let _ = tx.send(cmd);
+    }
+}
+
+fn run_replay_cmd(cmd: MouseReplayCmd) {
+    unsafe {
+        match cmd {
+            MouseReplayCmd::RightClick => {
+                let inputs = [
+                    make_mouse_input(MOUSEEVENTF_RIGHTDOWN),
+                    make_mouse_input(MOUSEEVENTF_RIGHTUP),
+                ];
+                let _ = SendInput(
+                    inputs.len() as u32,
+                    inputs.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            }
+            MouseReplayCmd::RightDownAt { ox, oy, cx, cy } => {
+                let _ = SetCursorPos(ox, oy);
+                let input = make_mouse_input(MOUSEEVENTF_RIGHTDOWN);
+                let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+                if cx != ox || cy != oy {
+                    let _ = SetCursorPos(cx, cy);
+                }
+            }
+            MouseReplayCmd::RightUp => {
+                let input = make_mouse_input(MOUSEEVENTF_RIGHTUP);
+                let _ = SendInput(1, &input, std::mem::size_of::<INPUT>() as i32);
+            }
+            MouseReplayCmd::Quit => {}
+        }
+    }
+}
 
 fn is_blocked_or_self(x: i32, y: i32) -> (bool, Option<String>) {
     let self_pid = std::process::id();
@@ -1070,15 +1189,51 @@ fn emit_mouse_trigger(x: i32, y: i32, fg_process: Option<String>) {
     }
 }
 
+/// Pure helper for drag distance check (also unit-tested).
+fn exceeded_drag_threshold(ox: i32, oy: i32, x: i32, y: i32) -> bool {
+    let dx = (x - ox) as i64;
+    let dy = (y - oy) as i64;
+    let limit = RBTN_DRAG_THRESHOLD_PX as i64;
+    dx * dx + dy * dy > limit * limit
+}
+
 unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && lparam != 0 {
-        let mode = MOUSE_HOOK_MODE.load(Ordering::Relaxed);
-        if mode != 0 {
-            let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
-            let msg = wparam as u32;
-            let x = ms.pt.x;
-            let y = ms.pt.y;
+        let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        // Always pass through our own replayed synthetic events so we never recurse.
+        if (ms.flags & LLMHF_INJECTED) != 0 && ms.dwExtraInfo == RTOOLS_INJECTED_MOUSE_EXTRA {
+            return unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) };
+        }
 
+        let msg = wparam as u32;
+        let x = ms.pt.x;
+        let y = ms.pt.y;
+        let mode = MOUSE_HOOK_MODE.load(Ordering::Relaxed);
+
+        // Always settle any in-flight deferred right-button state on WM_RBUTTONUP, even if
+        // the user disabled or changed trigger mode mid-press.
+        if msg == WM_RBUTTONUP {
+            let prev = MOUSE_RBTN_STATE.swap(RBTN_IDLE, Ordering::SeqCst);
+            match prev {
+                RBTN_HOLDING => {
+                    // Released before long-press threshold -> replay normal right-click!
+                    send_replay_cmd(MouseReplayCmd::RightClick);
+                    return 1;
+                }
+                RBTN_PASSTHROUGH => {
+                    // Drag/chord in progress -> queue RightUp after RightDown on the same FIFO worker.
+                    send_replay_cmd(MouseReplayCmd::RightUp);
+                    return 1;
+                }
+                RBTN_TRIGGERED => {
+                    // Super Panel already opened -> swallow release completely.
+                    return 1;
+                }
+                _ => {}
+            }
+        }
+
+        if mode != 0 {
             match mode {
                 // Mode 1: Middle Click
                 1 if msg == WM_MBUTTONDOWN => {
@@ -1087,7 +1242,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                         emit_mouse_trigger(x, y, fg);
                     }
                 }
-                // Mode 2: Long Press Right Mouse Button
+                // Mode 2: Long Press Right Mouse Button (defer & replay, zero bleed-through)
                 2 => match msg {
                     WM_RBUTTONDOWN => {
                         let (blocked, _) = is_blocked_or_self(x, y);
@@ -1095,42 +1250,87 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             let gen_id = MOUSE_RBUTTON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
                             MOUSE_RDOWN_X.store(x, Ordering::SeqCst);
                             MOUSE_RDOWN_Y.store(y, Ordering::SeqCst);
-                            MOUSE_SWALLOW_NEXT_RUP.store(false, Ordering::SeqCst);
-                            MOUSE_RBUTTON_DOWN.store(true, Ordering::SeqCst);
-                            let delay_ms = MOUSE_LONG_PRESS_MS.load(Ordering::Relaxed).clamp(150, 1200);
+                            MOUSE_RBTN_STATE.store(RBTN_HOLDING, Ordering::SeqCst);
+                            let delay_ms =
+                                MOUSE_LONG_PRESS_MS.load(Ordering::Relaxed).clamp(150, 1200);
                             std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(delay_ms as u64));
-                                if MOUSE_RBUTTON_DOWN.load(Ordering::SeqCst)
-                                    && MOUSE_RBUTTON_GEN.load(Ordering::SeqCst) == gen_id
+                                std::thread::sleep(std::time::Duration::from_millis(
+                                    delay_ms as u64,
+                                ));
+                                if MOUSE_RBUTTON_GEN.load(Ordering::SeqCst) != gen_id {
+                                    return;
+                                }
+                                let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
+                                let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
+                                let (cx, cy) = cursor_pos().unwrap_or((ox, oy));
+                                if exceeded_drag_threshold(ox, oy, cx, cy) {
+                                    return;
+                                }
+                                if MOUSE_RBTN_STATE
+                                    .compare_exchange(
+                                        RBTN_HOLDING,
+                                        RBTN_TRIGGERED,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_ok()
                                 {
-                                    let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
-                                    let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
-                                    let (cx, cy) = cursor_pos().unwrap_or((ox, oy));
-                                    if (cx - ox).abs() <= 12 && (cy - oy).abs() <= 12 {
-                                        let (still_blocked, fg) = is_blocked_or_self(cx, cy);
-                                        if !still_blocked {
-                                            MOUSE_SWALLOW_NEXT_RUP.store(true, Ordering::SeqCst);
-                                            emit_mouse_trigger(cx, cy, fg);
-                                        }
+                                    let (still_blocked, fg) = is_blocked_or_self(cx, cy);
+                                    if !still_blocked {
+                                        emit_mouse_trigger(cx, cy, fg);
+                                    } else {
+                                        // Unexpectedly over self/blocked window -> fall back cleanly
+                                        MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
                                     }
                                 }
                             });
+                            // Swallow WM_RBUTTONDOWN immediately so desktop/apps don't select or capture!
+                            return 1;
                         }
                     }
                     WM_MOUSEMOVE => {
-                        if MOUSE_RBUTTON_DOWN.load(Ordering::Relaxed) {
+                        if MOUSE_RBTN_STATE.load(Ordering::Relaxed) == RBTN_HOLDING {
                             let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
                             let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
-                            if (x - ox).abs() > 14 || (y - oy).abs() > 14 {
-                                // User is dragging with right button -> cancel long-press
-                                MOUSE_RBUTTON_DOWN.store(false, Ordering::SeqCst);
+                            if exceeded_drag_threshold(ox, oy, x, y)
+                                && MOUSE_RBTN_STATE
+                                    .compare_exchange(
+                                        RBTN_HOLDING,
+                                        RBTN_PASSTHROUGH,
+                                        Ordering::SeqCst,
+                                        Ordering::SeqCst,
+                                    )
+                                    .is_ok()
+                            {
+                                // User is right-dragging: replay the deferred right-down at the origin.
+                                send_replay_cmd(MouseReplayCmd::RightDownAt {
+                                    ox,
+                                    oy,
+                                    cx: x,
+                                    cy: y,
+                                });
                             }
                         }
                     }
-                    WM_RBUTTONUP => {
-                        MOUSE_RBUTTON_DOWN.store(false, Ordering::SeqCst);
-                        if MOUSE_SWALLOW_NEXT_RUP.swap(false, Ordering::SeqCst) {
-                            return 1;
+                    WM_LBUTTONDOWN => {
+                        // Left+Right chord while holding -> hand right-down back to the OS immediately.
+                        if MOUSE_RBTN_STATE
+                            .compare_exchange(
+                                RBTN_HOLDING,
+                                RBTN_PASSTHROUGH,
+                                Ordering::SeqCst,
+                                Ordering::SeqCst,
+                            )
+                            .is_ok()
+                        {
+                            let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
+                            let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
+                            send_replay_cmd(MouseReplayCmd::RightDownAt {
+                                ox,
+                                oy,
+                                cx: x,
+                                cy: y,
+                            });
                         }
                     }
                     _ => {}
@@ -1157,6 +1357,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
 pub struct GlobalMouseHook {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
+    replay_thread: Option<JoinHandle<()>>,
     rx: Receiver<MouseTriggerEvent>,
 }
 
@@ -1168,16 +1369,31 @@ impl GlobalMouseHook {
         waker: cpui::Waker,
     ) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
+        let (replay_tx, replay_rx) = mpsc::channel::<MouseReplayCmd>();
         MOUSE_HOOK_MODE.store(mode, Ordering::SeqCst);
         MOUSE_LONG_PRESS_MS.store(long_press_ms.clamp(150, 1200), Ordering::SeqCst);
-        MOUSE_RBUTTON_DOWN.store(false, Ordering::SeqCst);
-        MOUSE_SWALLOW_NEXT_RUP.store(false, Ordering::SeqCst);
+        MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
         if let Ok(mut b) = MOUSE_BLOCKED_APPS.lock() {
             *b = blocked_apps;
         }
         if let Ok(mut guard) = MOUSE_HOOK_SINK.lock() {
             *guard = Some((tx, waker));
         }
+        if let Ok(mut guard) = MOUSE_REPLAY_TX.lock() {
+            *guard = Some(replay_tx);
+        }
+
+        let replay_thread = thread::Builder::new()
+            .name("rtools-mouse-replay".into())
+            .spawn(move || {
+                while let Ok(cmd) = replay_rx.recv() {
+                    if matches!(cmd, MouseReplayCmd::Quit) {
+                        break;
+                    }
+                    run_replay_cmd(cmd);
+                }
+            })
+            .ok()?;
 
         let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
         let thread = thread::Builder::new()
@@ -1209,6 +1425,7 @@ impl GlobalMouseHook {
         Some(Self {
             thread_id: tid,
             thread: Some(thread),
+            replay_thread: Some(replay_thread),
             rx,
         })
     }
@@ -1216,6 +1433,15 @@ impl GlobalMouseHook {
     pub fn update_config(&self, mode: u32, long_press_ms: u32, blocked_apps: Vec<String>) {
         MOUSE_HOOK_MODE.store(mode, Ordering::SeqCst);
         MOUSE_LONG_PRESS_MS.store(long_press_ms.clamp(150, 1200), Ordering::SeqCst);
+        if mode != 2 {
+            // Reset any pending holding state if switching away from LongRightClick
+            let _ = MOUSE_RBTN_STATE.compare_exchange(
+                RBTN_HOLDING,
+                RBTN_IDLE,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
         if let Ok(mut b) = MOUSE_BLOCKED_APPS.lock() {
             *b = blocked_apps;
         }
@@ -1233,10 +1459,14 @@ impl GlobalMouseHook {
 impl Drop for GlobalMouseHook {
     fn drop(&mut self) {
         MOUSE_HOOK_MODE.store(0, Ordering::SeqCst);
-        MOUSE_RBUTTON_DOWN.store(false, Ordering::SeqCst);
-        MOUSE_SWALLOW_NEXT_RUP.store(false, Ordering::SeqCst);
+        MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
         if let Ok(mut guard) = MOUSE_HOOK_SINK.lock() {
             *guard = None;
+        }
+        if let Ok(mut guard) = MOUSE_REPLAY_TX.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(MouseReplayCmd::Quit);
+            }
         }
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
@@ -1244,5 +1474,28 @@ impl Drop for GlobalMouseHook {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.replay_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drag_threshold_uses_euclidean_distance() {
+        assert!(!exceeded_drag_threshold(100, 100, 100, 100));
+        assert!(!exceeded_drag_threshold(100, 100, 108, 100));
+        assert!(!exceeded_drag_threshold(100, 100, 105, 105)); // 25 + 25 = 50 <= 64
+        assert!(exceeded_drag_threshold(100, 100, 109, 100)); // 81 > 64
+        assert!(exceeded_drag_threshold(100, 100, 106, 106)); // 72 > 64
+    }
+
+    #[test]
+    fn system_dpi_scale_is_sane() {
+        let s = system_dpi_scale();
+        assert!((1.0..=4.0).contains(&s));
     }
 }

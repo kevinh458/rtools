@@ -1,4 +1,4 @@
-use cpui::{Align, Bitmap, Color, CursorIcon, IconName, Key, Ui, Waker, Window};
+use cpui::{Align, Bitmap, Color, CursorIcon, IconName, Key, Monitor, Ui, Waker, Window};
 use launcher_core::app_scanner::LaunchTarget;
 use launcher_core::icon_util;
 use launcher_core::plugin::InstalledDynamicPlugin;
@@ -17,6 +17,44 @@ pub fn super_panel_window() -> Window {
 pub const SUPER_PANEL_W: f32 = 316.0;
 pub const SUPER_PANEL_H: f32 = 438.0;
 pub const FLOAT_BALL_SIZE: f32 = 58.0;
+
+/// Checks whether the floating ball's center at logical top-left `pos` lies inside a logical rect.
+pub fn is_float_ball_pos_in_rect(pos: (f32, f32), x: f32, y: f32, w: f32, h: f32) -> bool {
+    if !pos.0.is_finite() || !pos.1.is_finite() {
+        return false;
+    }
+    let cx = pos.0 + FLOAT_BALL_SIZE * 0.5;
+    let cy = pos.1 + FLOAT_BALL_SIZE * 0.5;
+    cx >= x + 4.0 && cx <= x + w - 4.0 && cy >= y + 4.0 && cy <= y + h - 4.0
+}
+
+/// Computes a safe default logical position on the right side of a logical work-area rect.
+pub fn default_float_ball_pos_in_rect(x: f32, y: f32, w: f32, h: f32) -> (f32, f32) {
+    let bx = (x + w - FLOAT_BALL_SIZE - 28.0).max(x + 12.0);
+    let max_y = (h - FLOAT_BALL_SIZE - 48.0).max(48.0);
+    let by = y + (h * 0.65).clamp(48.0, max_y);
+    (bx, by)
+}
+
+/// Checks whether the floating ball's center at logical top-left `pos` lies inside any active
+/// monitor's visible work area (so stale/out-of-bounds/DPI-mismatched saved coordinates can be
+/// detected and auto-recovered).
+pub fn is_float_ball_pos_visible(pos: (f32, f32), monitors: &[Monitor]) -> bool {
+    monitors.iter().any(|m| {
+        let a = m.work_area;
+        is_float_ball_pos_in_rect(pos, a.x, a.y, a.w, a.h)
+    })
+}
+
+/// Computes a safe default logical position on the right side of the primary (or first) monitor.
+pub fn default_float_ball_pos(monitors: &[Monitor]) -> Option<(f32, f32)> {
+    let m = monitors
+        .iter()
+        .find(|m| m.primary)
+        .or_else(|| monitors.first())?;
+    let a = m.work_area;
+    Some(default_float_ball_pos_in_rect(a.x, a.y, a.w, a.h))
+}
 
 #[derive(Default)]
 pub struct FloatBallActions {
@@ -45,7 +83,8 @@ pub struct FloatBallState {
     press_origin: Option<(f32, f32)>,
     dragged_this_press: bool,
     last_saved_pos: Option<(i32, i32)>,
-    hwnd_configured: bool,
+    position_verified: bool,
+    pending_reset_pos: bool,
 }
 
 impl Default for FloatBallState {
@@ -60,39 +99,63 @@ impl FloatBallState {
             press_origin: None,
             dragged_this_press: false,
             last_saved_pos: None,
-            hwnd_configured: false,
+            position_verified: false,
+            pending_reset_pos: false,
         }
     }
 
-    pub fn render(&mut self, ui: &mut Ui<'_>, logo: &Bitmap, hwnd: Option<isize>) -> FloatBallActions {
-        let mut act = FloatBallActions::default();
-        if !self.hwnd_configured
-            && let Some(h) = hwnd
-        {
-            win_util::configure_launcher_window(h, true);
-            self.hwnd_configured = true;
-        }
+    pub fn request_reset_position(&mut self) {
+        self.pending_reset_pos = true;
+        self.position_verified = false;
+    }
 
-        // Persist position when user finishes dragging the floating ball
-        if let Some((px, py)) = ui.window_position() {
-            let rounded = (px.round() as i32, py.round() as i32);
-            if self.last_saved_pos != Some(rounded) {
-                self.last_saved_pos = Some(rounded);
-                act.pos_changed = Some((px, py));
+    pub fn render(&mut self, ui: &mut Ui<'_>, logo: &Bitmap) -> FloatBallActions {
+        let mut act = FloatBallActions::default();
+
+        // NOTE: Do NOT call `win_util::configure_launcher_window` on the transparent floating ball!
+        // `cpui` renders `transparent(true)` windows via Win32 `UpdateLayeredWindow` (`WS_EX_LAYERED`)
+        // and already handles `skip_taskbar(true)` via winit; mutating DWM corner attributes or
+        // `GWL_EXSTYLE` + `SWP_FRAMECHANGED` interferes with layered per-pixel alpha presentation.
+
+        // Verify on first frame (or explicit reset) that the ball is actually inside a visible monitor
+        // work area in logical coordinates; auto-heal stale/off-screen saved coordinates.
+        let monitors = ui.monitors().to_vec();
+        if self.pending_reset_pos || !self.position_verified {
+            if !monitors.is_empty() {
+                let current_pos = ui.window_position();
+                let need_relocate = self.pending_reset_pos
+                    || current_pos.is_some_and(|p| !is_float_ball_pos_visible(p, &monitors));
+                if need_relocate && let Some((sx, sy)) = default_float_ball_pos(&monitors) {
+                    ui.set_window_position(sx, sy);
+                    let rounded = (sx.round() as i32, sy.round() as i32);
+                    self.last_saved_pos = Some(rounded);
+                    act.pos_changed = Some((sx, sy));
+                }
+                self.pending_reset_pos = false;
+                self.position_verified = true;
+            }
+        } else if let Some((px, py)) = ui.window_position() {
+            // Persist position only when inside a visible monitor so off-screen coords never stick
+            if monitors.is_empty() || is_float_ball_pos_visible((px, py), &monitors) {
+                let rounded = (px.round() as i32, py.round() as i32);
+                if self.last_saved_pos != Some(rounded) {
+                    self.last_saved_pos = Some(rounded);
+                    act.pos_changed = Some((px, py));
+                }
             }
         }
 
         let t = ui.theme();
         let dark = t.is_dark();
         let ball_bg = if dark {
-            Color::hex(0x25262e).alpha(0.94)
+            Color::hex(0x25262e).alpha(0.95)
         } else {
-            Color::hex(0xffffff).alpha(0.95)
+            Color::hex(0xffffff).alpha(0.96)
         };
         let ball_hover_bg = if dark {
-            Color::hex(0x31333e).alpha(0.98)
+            Color::hex(0x31333e).alpha(0.99)
         } else {
-            Color::hex(0xf1f5f9).alpha(0.98)
+            Color::hex(0xf1f5f9).alpha(0.99)
         };
 
         // Transparent canvas with centered circular badge
@@ -106,8 +169,8 @@ impl FloatBallState {
                     .size(50, 50)
                     .rounded_full()
                     .bg(ball_bg)
-                    .border(1.5, t.accent.alpha(0.65))
-                    .hover(|s| s.bg(ball_hover_bg).border(1.5, t.accent))
+                    .border(2.0, t.accent.alpha(0.82))
+                    .hover(|s| s.bg(ball_hover_bg).border(2.0, t.accent))
                     .items_center()
                     .justify_center()
                     .children_with_response(|ui| {
@@ -851,5 +914,20 @@ fn cycle_panel_wallpaper(cur: &str) -> &'static str {
         "preset:midnight" => "preset:aurora",
         "preset:aurora" => "preset:carbon",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_ball_default_pos_is_visible_on_scaled_display() {
+        // 1920x1080 @ 150% DPI => 1280x693 logical work area
+        let pos = default_float_ball_pos_in_rect(0.0, 0.0, 1280.0, 693.0);
+        assert!(is_float_ball_pos_in_rect(pos, 0.0, 0.0, 1280.0, 693.0));
+        // Previously buggy physical coord (1832, 860) would be off-screen on 1280x693 logical!
+        assert!(!is_float_ball_pos_in_rect((1832.0, 860.0), 0.0, 0.0, 1280.0, 693.0));
+        assert!(!is_float_ball_pos_in_rect((f32::NAN, 100.0), 0.0, 0.0, 1280.0, 693.0));
     }
 }

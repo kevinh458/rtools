@@ -2,6 +2,7 @@ pub mod app_scanner;
 pub mod db;
 pub mod fuzzy;
 pub mod icon_util;
+pub mod panel;
 pub mod plugin;
 pub mod settings;
 pub mod store;
