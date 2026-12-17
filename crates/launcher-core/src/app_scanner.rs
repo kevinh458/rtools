@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::db::PluginDb;
 use crate::fuzzy::SearchTokens;
+use crate::settings::LocalLaunchItem;
 use crate::win_util::{self, CREATE_NO_WINDOW};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum AppKind {
     StartMenu,
     Uwp,
     Custom,
+    LocalLaunch,
 }
 
 impl AppKind {
@@ -27,6 +29,7 @@ impl AppKind {
             AppKind::StartMenu => "应用程序",
             AppKind::Uwp => "系统应用",
             AppKind::Custom => "自定义目录",
+            AppKind::LocalLaunch => "本地启动",
         }
     }
 }
@@ -111,6 +114,8 @@ pub struct AppIndex {
     entries: Arc<Mutex<Vec<AppEntry>>>,
     usage: UsageStats,
     custom_dirs: Arc<Mutex<Vec<String>>>,
+    local_launch_enabled: Arc<Mutex<bool>>,
+    local_launch_items: Arc<Mutex<Vec<LocalLaunchItem>>>,
     dirty_flag: Arc<Mutex<bool>>,
     _watcher: Option<RecommendedWatcher>,
     last_refresh: Arc<Mutex<Instant>>,
@@ -119,8 +124,17 @@ pub struct AppIndex {
 }
 
 impl AppIndex {
-    pub fn new(custom_dirs_init: Vec<String>) -> Self {
-        let entries = Arc::new(Mutex::new(builtin_system_apps()));
+    pub fn new(
+        custom_dirs_init: Vec<String>,
+        local_launch_enabled_init: bool,
+        local_launch_items_init: Vec<LocalLaunchItem>,
+    ) -> Self {
+        let mut initial_entries = Vec::new();
+        if local_launch_enabled_init {
+            append_local_launch_entries(&local_launch_items_init, &mut initial_entries);
+        }
+        initial_entries.extend(builtin_system_apps());
+        let entries = Arc::new(Mutex::new(initial_entries));
         let dirty_flag = Arc::new(Mutex::new(false));
         let last_refresh = Arc::new(Mutex::new(Instant::now()));
         let scanning = Arc::new(Mutex::new(false));
@@ -151,6 +165,8 @@ impl AppIndex {
             entries,
             usage,
             custom_dirs: Arc::new(Mutex::new(custom_dirs_init)),
+            local_launch_enabled: Arc::new(Mutex::new(local_launch_enabled_init)),
+            local_launch_items: Arc::new(Mutex::new(local_launch_items_init)),
             dirty_flag,
             _watcher: watcher,
             last_refresh,
@@ -174,6 +190,34 @@ impl AppIndex {
         self.trigger_rescan(waker);
     }
 
+    /// Updates user-configured local launch entries and updates the in-memory index immediately.
+    pub fn set_local_launch(
+        &self,
+        enabled: bool,
+        items: Vec<LocalLaunchItem>,
+        waker: Option<cpui::Waker>,
+    ) {
+        if let Ok(mut g) = self.local_launch_enabled.lock() {
+            *g = enabled;
+        }
+        if let Ok(mut g) = self.local_launch_items.lock() {
+            *g = items.clone();
+        }
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|e| e.kind != AppKind::LocalLaunch);
+            if enabled {
+                let mut custom_entries = Vec::new();
+                append_local_launch_entries(&items, &mut custom_entries);
+                custom_entries.extend(guard.drain(..));
+                *guard = custom_entries;
+            }
+        }
+        self.version.fetch_add(1, Ordering::Relaxed);
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
     /// Triggers an asynchronous full rescan of Start Menu, UWP/Store apps, System tools, and custom dirs.
     pub fn trigger_rescan(&self, waker: Option<cpui::Waker>) {
         if let Ok(mut s) = self.scanning.lock() {
@@ -188,13 +232,23 @@ impl AppIndex {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        let ll_enabled = self
+            .local_launch_enabled
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(true);
+        let ll_items = self
+            .local_launch_items
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         let last_refresh = Arc::clone(&self.last_refresh);
         let scanning = Arc::clone(&self.scanning);
         let dirty_flag = Arc::clone(&self.dirty_flag);
         let version = Arc::clone(&self.version);
 
         std::thread::spawn(move || {
-            let scanned = scan_all_apps(&custom_dirs);
+            let scanned = scan_all_apps(&custom_dirs, ll_enabled, &ll_items);
             // Pre-warm icons for the top system & StartMenu entries off the UI thread
             for entry in scanned.iter().take(36) {
                 crate::icon_util::prefetch_app_icon(&entry.target);
@@ -272,11 +326,20 @@ impl AppIndex {
             if let Some(base) = entry.tokens.score(q) {
                 let freq = self.usage.count_of(&entry.id);
                 let boost = self.usage.boost_for(&entry.id);
-                // When query is empty, show frequently used apps + core system tools
-                if q.is_empty() && freq == 0 && entry.kind != AppKind::System {
+                // When query is empty, show frequently used apps, custom local-launch items, + core system tools
+                if q.is_empty()
+                    && freq == 0
+                    && entry.kind != AppKind::System
+                    && entry.kind != AppKind::LocalLaunch
+                {
                     continue;
                 }
-                results.push((entry.clone(), base + boost));
+                let local_bonus = if entry.kind == AppKind::LocalLaunch {
+                    95
+                } else {
+                    0
+                };
+                results.push((entry.clone(), base + boost + local_bonus));
             }
         }
         results.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
@@ -287,7 +350,7 @@ impl AppIndex {
 
 impl Default for AppIndex {
     fn default() -> Self {
-        Self::new(Vec::new())
+        Self::new(Vec::new(), true, Vec::new())
     }
 }
 
@@ -312,9 +375,56 @@ fn start_menu_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn scan_all_apps(custom_dirs: &[String]) -> Vec<AppEntry> {
-    let mut all = builtin_system_apps();
+fn append_local_launch_entries(items: &[LocalLaunchItem], out: &mut Vec<AppEntry>) {
+    for item in items {
+        let p = item.path.trim();
+        if p.is_empty() {
+            continue;
+        }
+        let mut aliases = Vec::new();
+        if let Some(stem) = Path::new(p).file_stem().and_then(|s| s.to_str())
+            && !stem.eq_ignore_ascii_case(&item.name)
+        {
+            aliases.push(stem.to_string());
+        }
+        if let Some(parent) = Path::new(p)
+            .parent()
+            .and_then(|d| d.file_name())
+            .and_then(|s| s.to_str())
+            && !parent.is_empty()
+        {
+            aliases.push(parent.to_string());
+        }
+        add_common_app_aliases(&item.name, &mut aliases);
+        out.push(AppEntry {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            subtitle: p.to_string(),
+            kind: AppKind::LocalLaunch,
+            target: LaunchTarget::ShellPath(p.to_string()),
+            tokens: SearchTokens::new(&item.name, &aliases),
+        });
+    }
+}
+
+fn scan_all_apps(
+    custom_dirs: &[String],
+    local_launch_enabled: bool,
+    local_launch_items: &[LocalLaunchItem],
+) -> Vec<AppEntry> {
+    let mut all = Vec::new();
+    if local_launch_enabled {
+        append_local_launch_entries(local_launch_items, &mut all);
+    }
     let mut seen_names: HashSet<String> = all.iter().map(|a| a.name.to_lowercase()).collect();
+
+    for sys in builtin_system_apps() {
+        let key = sys.name.to_lowercase();
+        if !seen_names.contains(&key) {
+            seen_names.insert(key);
+            all.push(sys);
+        }
+    }
 
     // 1. Start Menu & Desktop shortcuts
     for dir in start_menu_dirs() {

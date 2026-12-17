@@ -1,5 +1,6 @@
 use cpui::Color;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use crate::db::{CloudSyncConfig, PluginDb};
 
@@ -188,6 +189,188 @@ impl WindowPlaceMode {
     }
 }
 
+/// A user-configured custom local file/executable launch entry (uTools "本地启动").
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalLaunchItem {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+impl LocalLaunchItem {
+    pub fn from_path(path: impl Into<String>) -> Self {
+        let path_str = path.into();
+        let name = std::path::Path::new(&path_str)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&path_str)
+            .to_string();
+        let id = format!(
+            "ll:{}",
+            path_str.to_ascii_lowercase().replace('\\', "/")
+        );
+        Self {
+            id,
+            name,
+            path: path_str,
+            pinned: false,
+        }
+    }
+}
+
+/// Mouse trigger mode for invoking the Super Panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SuperPanelTrigger {
+    #[default]
+    MiddleClick,
+    LongRightClick,
+    XButton1,
+    XButton2,
+}
+
+impl SuperPanelTrigger {
+    pub const ALL: &'static [SuperPanelTrigger] = &[
+        SuperPanelTrigger::MiddleClick,
+        SuperPanelTrigger::LongRightClick,
+        SuperPanelTrigger::XButton1,
+        SuperPanelTrigger::XButton2,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::MiddleClick => "按下鼠标中键",
+            Self::LongRightClick => "长按鼠标右键",
+            Self::XButton1 => "按下鼠标侧键 (后退)",
+            Self::XButton2 => "按下鼠标侧键 (前进)",
+        }
+    }
+
+    pub fn to_hook_mode(&self) -> u32 {
+        match self {
+            Self::MiddleClick => 1,
+            Self::LongRightClick => 2,
+            Self::XButton1 => 3,
+            Self::XButton2 => 4,
+        }
+    }
+}
+
+/// Target action of an item pinned inside the Super Panel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum SuperPanelItemKind {
+    Builtin(String),
+    Plugin(String),
+    LocalFile(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuperPanelItem {
+    pub id: String,
+    pub title: String,
+    pub kind: SuperPanelItemKind,
+}
+
+pub fn default_super_panel_items() -> Vec<SuperPanelItem> {
+    vec![
+        SuperPanelItem {
+            id: "sp:show_desktop".into(),
+            title: "显示桌面".into(),
+            kind: SuperPanelItemKind::Builtin("show_desktop".into()),
+        },
+        SuperPanelItem {
+            id: "sp:lock_screen".into(),
+            title: "锁屏".into(),
+            kind: SuperPanelItemKind::Builtin("lock_screen".into()),
+        },
+        SuperPanelItem {
+            id: "sp:calculator".into(),
+            title: "计算器".into(),
+            kind: SuperPanelItemKind::Builtin("calculator".into()),
+        },
+        SuperPanelItem {
+            id: "sp:notepad".into(),
+            title: "记事本".into(),
+            kind: SuperPanelItemKind::Builtin("notepad".into()),
+        },
+        SuperPanelItem {
+            id: "sp:screenshot".into(),
+            title: "截图".into(),
+            kind: SuperPanelItemKind::Builtin("screenshot".into()),
+        },
+        SuperPanelItem {
+            id: "sp:screenshot_pin".into(),
+            title: "截图悬浮".into(),
+            kind: SuperPanelItemKind::Builtin("screenshot_pin".into()),
+        },
+        SuperPanelItem {
+            id: "sp:color_picker".into(),
+            title: "取色".into(),
+            kind: SuperPanelItemKind::Builtin("color_picker".into()),
+        },
+    ]
+}
+
+/// Super Panel configuration (mirroring uTools Super Panel settings).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuperPanelConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trigger: SuperPanelTrigger,
+    #[serde(default = "default_long_press_ms")]
+    pub long_press_ms: u32,
+    #[serde(default)]
+    pub wallpaper: String,
+    #[serde(default)]
+    pub quick_translate: bool,
+    #[serde(default)]
+    pub voice_interact: bool,
+    #[serde(default)]
+    pub auto_pin_features: bool,
+    #[serde(default)]
+    pub blocked_apps: Vec<String>,
+    #[serde(default = "default_super_panel_items")]
+    pub items: Vec<SuperPanelItem>,
+}
+
+fn default_long_press_ms() -> u32 {
+    300
+}
+
+impl Default for SuperPanelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trigger: SuperPanelTrigger::MiddleClick,
+            long_press_ms: default_long_press_ms(),
+            wallpaper: String::new(),
+            quick_translate: false,
+            voice_interact: false,
+            auto_pin_features: false,
+            blocked_apps: Vec::new(),
+            items: default_super_panel_items(),
+        }
+    }
+}
+
+/// Per-plugin runtime behavior preferences (mirroring uTools plugin settings popup).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct PluginBehaviorConfig {
+    #[serde(default)]
+    pub auto_detach: bool,
+    #[serde(default)]
+    pub kill_on_exit: bool,
+    #[serde(default)]
+    pub auto_start_with_app: bool,
+    #[serde(default)]
+    pub allow_push_search: bool,
+}
+
 /// Complete RTools user preferences (mirroring uTools Settings / Personal Center),
 /// persisted inside `PluginDb::new("rtools-core")` so it automatically participates in cloud sync.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +407,24 @@ pub struct AppSettings {
     /// Optional remembered window top-left position `(x, y)`.
     #[serde(default)]
     pub last_window_pos: Option<(i32, i32)>,
+    /// Whether custom local file launch is enabled (uTools "本地启动").
+    #[serde(default = "default_true")]
+    pub local_launch_enabled: bool,
+    /// User-added custom executables / shortcuts / files for instant launch.
+    #[serde(default)]
+    pub local_launch_items: Vec<LocalLaunchItem>,
+    /// Whether the desktop floating ball widget is shown.
+    #[serde(default)]
+    pub float_ball_enabled: bool,
+    /// Remembered desktop floating ball logical position `(x, y)`.
+    #[serde(default)]
+    pub float_ball_pos: Option<(f32, f32)>,
+    /// Super Panel preferences and pinned items.
+    #[serde(default)]
+    pub super_panel: SuperPanelConfig,
+    /// Per-plugin runtime behavior settings (detach, kill on exit, auto-start, push to search).
+    #[serde(default)]
+    pub plugin_configs: BTreeMap<String, PluginBehaviorConfig>,
 }
 
 fn default_true() -> bool {
@@ -260,6 +461,12 @@ impl Default for AppSettings {
             custom_scan_dirs: Vec::new(),
             cloud_sync: CloudSyncConfig::default(),
             last_window_pos: None,
+            local_launch_enabled: true,
+            local_launch_items: Vec::new(),
+            float_ball_enabled: false,
+            float_ball_pos: None,
+            super_panel: SuperPanelConfig::default(),
+            plugin_configs: BTreeMap::new(),
         }
     }
 }
@@ -287,5 +494,51 @@ impl AppSettings {
         if disabled {
             self.disabled_plugins.push(id.to_string());
         }
+    }
+
+    pub fn plugin_config(&self, id: &str) -> PluginBehaviorConfig {
+        self.plugin_configs.get(id).cloned().unwrap_or_default()
+    }
+
+    pub fn plugin_config_mut(&mut self, id: &str) -> &mut PluginBehaviorConfig {
+        self.plugin_configs.entry(id.to_string()).or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_with_local_launch_and_super_panel() {
+        let mut s = AppSettings::default();
+        s.local_launch_enabled = true;
+        s.local_launch_items
+            .push(LocalLaunchItem::from_path(r"D:\Software\geek.exe"));
+        s.float_ball_enabled = true;
+        s.super_panel.enabled = true;
+        s.super_panel.trigger = SuperPanelTrigger::LongRightClick;
+        s.super_panel.long_press_ms = 350;
+        s.plugin_config_mut("json-editor").auto_detach = true;
+
+        let json = serde_json::to_string(&s).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.local_launch_items.len(), 1);
+        assert_eq!(parsed.local_launch_items[0].name, "geek");
+        assert!(parsed.float_ball_enabled);
+        assert_eq!(parsed.super_panel.trigger, SuperPanelTrigger::LongRightClick);
+        assert_eq!(parsed.super_panel.long_press_ms, 350);
+        assert!(parsed.plugin_config("json-editor").auto_detach);
+        assert_eq!(parsed.super_panel.items.len(), 7);
+    }
+
+    #[test]
+    fn legacy_settings_json_deserializes_with_defaults() {
+        let legacy = r#"{"hotkey":"alt_space","appearance":"dark"}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.local_launch_enabled);
+        assert!(!parsed.float_ball_enabled);
+        assert!(!parsed.super_panel.enabled);
+        assert_eq!(parsed.super_panel.items.len(), 7);
     }
 }

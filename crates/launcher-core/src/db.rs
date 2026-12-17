@@ -143,6 +143,12 @@ pub fn db_root_dir() -> PathBuf {
     dir
 }
 
+/// Returns the backing JSON file path for a specific namespace inside `db/`.
+pub fn namespace_file_path(namespace: &str) -> PathBuf {
+    let safe = sanitize_namespace(namespace);
+    db_root_dir().join(format!("{safe}.json"))
+}
+
 /// Returns `%LOCALAPPDATA%\RTools\local_data\<namespace>` (equivalent to `utools.getPluginLocalDataPath()`).
 /// Large caches, recordings, and non-synced artifacts belong here.
 pub fn plugin_local_data_dir(namespace: &str) -> PathBuf {

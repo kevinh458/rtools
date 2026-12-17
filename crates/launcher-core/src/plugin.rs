@@ -257,6 +257,9 @@ pub struct DynamicPluginManifest {
     pub author: String,
     #[serde(default)]
     pub badge: String,
+    /// Optional plugin icon path (e.g. `"logo.png"`) or built-in icon key.
+    #[serde(default)]
+    pub icon: String,
     /// Execution mode: `"list"` (default JSON-RPC list) or `"window"` (standalone CPUI GUI process).
     #[serde(default)]
     pub mode: String,

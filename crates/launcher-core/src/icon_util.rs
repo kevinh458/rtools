@@ -319,15 +319,54 @@ pub fn get_file_icon_fast(path: &str, is_dir: bool) -> Option<Bitmap> {
 }
 
 /// Returns a bespoke, high-DPI, transparent-background icon `Bitmap` for each plugin or action.
+/// Supports loading custom `logo.png` / `icon.png` from an installed plugin's directory when present,
+/// otherwise renders a distinct high-craft icon per plugin ID (with deterministic unique fallback for
+/// any third-party plugin so every plugin always has its own recognizable icon).
 pub fn get_plugin_bitmap(plugin_id: &str) -> Bitmap {
-    let key = format!("plugin:{plugin_id}");
+    get_plugin_bitmap_for(plugin_id, None, None)
+}
+
+pub fn get_plugin_bitmap_for(
+    plugin_id: &str,
+    plugin_dir: Option<&Path>,
+    icon_hint: Option<&str>,
+) -> Bitmap {
+    let cache_key = if let Some(dir) = plugin_dir {
+        format!("plugin:{plugin_id}@{}", dir.to_string_lossy())
+    } else {
+        format!("plugin:{plugin_id}")
+    };
     if let Ok(g) = cache().lock()
-        && let Some(Some(bmp)) = g.get(&key)
+        && let Some(Some(bmp)) = g.get(&cache_key)
     {
         return bmp.clone();
     }
 
-    let bmp = match plugin_id {
+    // 1. Try custom PNG icon inside the installed plugin directory (uTools `logo.png` style)
+    let mut loaded_custom: Option<Bitmap> = None;
+    if let Some(dir) = plugin_dir {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(hint) = icon_hint {
+            let h = hint.trim();
+            if !h.is_empty() && !h.starts_with("http://") && !h.starts_with("https://") {
+                candidates.push(dir.join(h));
+            }
+        }
+        candidates.push(dir.join("logo.png"));
+        candidates.push(dir.join("icon.png"));
+        for p in candidates {
+            if p.is_file()
+                && let Ok(bytes) = std::fs::read(&p)
+                && let Ok(bmp) = Bitmap::from_png(&bytes)
+            {
+                loaded_custom = Some(bmp);
+                break;
+            }
+        }
+    }
+
+    let bmp = loaded_custom.unwrap_or_else(|| match plugin_id {
+        "rtools-core" | "main" | "rtools" => generate_rtools_bitmap(64),
         "pulse-search" => Bitmap::from_png(PULSE_LOGO_PNG)
             .unwrap_or_else(|_| Bitmap::from_rgba(64, 64, render_magnifier_icon(64)).unwrap()),
         "remote-desktop" => Bitmap::from_rgba(64, 64, render_remote_monitor_icon(64)).unwrap(),
@@ -335,14 +374,24 @@ pub fn get_plugin_bitmap(plugin_id: &str) -> Bitmap {
         "screen-recorder" => Bitmap::from_rgba(64, 64, render_camera_rec_icon(64)).unwrap(),
         "hosts-switcher" => Bitmap::from_rgba(64, 64, render_hosts_globe_icon(64)).unwrap(),
         "kill-process" => Bitmap::from_rgba(64, 64, render_kill_process_icon(64)).unwrap(),
+        "demo-uuid-gen" => Bitmap::from_rgba(64, 64, render_uuid_gen_icon(64)).unwrap(),
         "store" => Bitmap::from_rgba(64, 64, render_store_cube_icon(64)).unwrap(),
         "rescan" => Bitmap::from_rgba(64, 64, render_refresh_icon(64)).unwrap(),
         "settings" => Bitmap::from_rgba(64, 64, render_settings_gear_icon(64)).unwrap(),
-        _ => Bitmap::from_rgba(64, 64, render_store_cube_icon(64)).unwrap(),
-    };
+        "local-launch" => Bitmap::from_rgba(64, 64, render_rocket_icon(64)).unwrap(),
+        // Super Panel built-in action icons (matching uTools palette)
+        "sp:show_desktop" => Bitmap::from_rgba(64, 64, render_sp_desktop_icon(64)).unwrap(),
+        "sp:lock_screen" => Bitmap::from_rgba(64, 64, render_sp_lock_icon(64)).unwrap(),
+        "sp:calculator" => Bitmap::from_rgba(64, 64, render_sp_calc_icon(64)).unwrap(),
+        "sp:notepad" => Bitmap::from_rgba(64, 64, render_sp_notepad_icon(64)).unwrap(),
+        "sp:screenshot" => Bitmap::from_rgba(64, 64, render_sp_crop_icon(64, false)).unwrap(),
+        "sp:screenshot_pin" => Bitmap::from_rgba(64, 64, render_sp_crop_icon(64, true)).unwrap(),
+        "sp:color_picker" => Bitmap::from_rgba(64, 64, render_sp_pipette_icon(64)).unwrap(),
+        other => Bitmap::from_rgba(64, 64, render_procedural_plugin_icon(other, 64)).unwrap(),
+    });
 
     if let Ok(mut g) = cache().lock() {
-        g.insert(key, Some(bmp.clone()));
+        g.insert(cache_key, Some(bmp.clone()));
     }
     bmp
 }
@@ -671,6 +720,269 @@ fn render_settings_gear_icon(size: u32) -> Vec<u8> {
             Some((99.0 - 20.0 * t, 102.0 + 25.0 * t, 241.0 - 15.0 * t, 1.0))
         } else {
             None
+        }
+    })
+}
+
+/// UUID Generator — vivid teal-indigo squircle with crisp white `#` hash / key bars.
+fn render_uuid_gen_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        if !in_rrect(nx, ny, 0.08, 0.08, 0.84, 0.84, 0.22) {
+            return None;
+        }
+        // Stylized `#` / key-ID glyph inside
+        let v1 = in_rrect(nx, ny, 0.32, 0.22, 0.09, 0.56, 0.03);
+        let v2 = in_rrect(nx, ny, 0.59, 0.22, 0.09, 0.56, 0.03);
+        let h1 = in_rrect(nx, ny, 0.22, 0.34, 0.56, 0.09, 0.03);
+        let h2 = in_rrect(nx, ny, 0.22, 0.57, 0.56, 0.09, 0.03);
+        if v1 || v2 || h1 || h2 {
+            Some((255.0, 255.0, 255.0, 1.0))
+        } else {
+            let t = ((nx + ny) * 0.5).clamp(0.0, 1.0);
+            Some((20.0 + 42.0 * t, 184.0 - 52.0 * t, 166.0 + 78.0 * t, 1.0))
+        }
+    })
+}
+
+/// Local Launch — dynamic upward rocket icon.
+fn render_rocket_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        // Rotate coordinates by 45 deg around (0.5, 0.5) so rocket points top-right
+        let dx = nx - 0.5;
+        let dy = ny - 0.5;
+        let rx = dx * 0.707 - dy * 0.707 + 0.5;
+        let ry = dx * 0.707 + dy * 0.707 + 0.5;
+        let body_half_w = if ry < 0.28 {
+            ((ry - 0.08).max(0.0) / 0.20) * 0.16
+        } else if ry <= 0.70 {
+            0.16
+        } else {
+            0.0
+        };
+        let in_body = (0.08..=0.70).contains(&ry) && (rx - 0.5).abs() <= body_half_w;
+        let in_window = ((rx - 0.5).powi(2) + (ry - 0.36).powi(2)).sqrt() <= 0.075;
+        let in_fins = (0.52..=0.76).contains(&ry) && (0.15..=0.28).contains(&(rx - 0.5).abs());
+        let in_flame = ry > 0.71 && ry <= 0.90 && (rx - 0.5).abs() <= (0.90 - ry) * 0.65;
+        if in_window {
+            Some((56.0, 189.0, 248.0, 1.0))
+        } else if in_body {
+            Some((241.0, 245.0, 249.0, 1.0))
+        } else if in_fins {
+            Some((99.0, 102.0, 241.0, 1.0))
+        } else if in_flame {
+            Some((249.0, 115.0, 22.0, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+/// Super Panel: Show Desktop (vibrant periwinkle monitor).
+fn render_sp_desktop_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        let screen = in_rrect(nx, ny, 0.10, 0.16, 0.80, 0.54, 0.10);
+        let stand = in_rrect(nx, ny, 0.33, 0.77, 0.34, 0.08, 0.04);
+        if screen || stand {
+            let t = ny.clamp(0.0, 1.0);
+            Some((96.0 - 10.0 * t, 125.0 - 15.0 * t, 248.0 - 12.0 * t, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+/// Super Panel: Lock Screen (periwinkle circle + white padlock).
+fn render_sp_lock_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        let d = ((nx - 0.5).powi(2) + (ny - 0.5).powi(2)).sqrt();
+        if d > 0.44 {
+            return None;
+        }
+        // Padlock shackle arc
+        let sd = ((nx - 0.5).powi(2) + (ny - 0.40).powi(2)).sqrt();
+        let shackle = ny <= 0.44 && (0.11..=0.17).contains(&sd);
+        // Padlock body outline + keyhole
+        let outer_body = in_rrect(nx, ny, 0.28, 0.44, 0.44, 0.29, 0.06);
+        let inner_body = in_rrect(nx, ny, 0.34, 0.50, 0.32, 0.17, 0.03);
+        let keyhole = ((nx - 0.5).powi(2) + (ny - 0.58).powi(2)).sqrt() <= 0.045;
+        if shackle || (outer_body && !inner_body) || keyhole {
+            Some((255.0, 255.0, 255.0, 1.0))
+        } else {
+            let t = ny.clamp(0.0, 1.0);
+            Some((92.0 - 12.0 * t, 114.0 - 12.0 * t, 244.0 - 10.0 * t, 1.0))
+        }
+    })
+}
+
+/// Super Panel: Calculator (crisp slate body + light screen + blue equals key).
+fn render_sp_calc_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        if !in_rrect(nx, ny, 0.19, 0.08, 0.62, 0.84, 0.09) {
+            return None;
+        }
+        if in_rrect(nx, ny, 0.27, 0.16, 0.46, 0.18, 0.03) {
+            return Some((191.0, 219.0, 254.0, 1.0));
+        }
+        // Right tall blue equals button
+        if in_rrect(nx, ny, 0.61, 0.58, 0.12, 0.26, 0.025) {
+            return Some((37.0, 99.0, 235.0, 1.0));
+        }
+        // Small light keys grid
+        let cols = [0.27, 0.44, 0.61];
+        let rows = [0.42, 0.58, 0.74];
+        for &cx in &cols {
+            for &cy in &rows {
+                if !(cx > 0.55 && cy > 0.50) && in_rrect(nx, ny, cx, cy, 0.12, 0.10, 0.02) {
+                    return Some((241.0, 245.0, 249.0, 1.0));
+                }
+            }
+        }
+        Some((100.0, 116.0, 139.0, 1.0))
+    })
+}
+
+/// Super Panel: Notepad (cyan cover with spiral rings and amber bottom trim).
+fn render_sp_notepad_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        // Spiral rings on top
+        let rings = [0.30, 0.43, 0.57, 0.70];
+        for &rx in &rings {
+            if in_rrect(nx, ny, rx - 0.03, 0.08, 0.06, 0.13, 0.03) {
+                return Some((226.0, 232.0, 240.0, 1.0));
+            }
+        }
+        if !in_rrect(nx, ny, 0.18, 0.15, 0.64, 0.77, 0.09) {
+            return None;
+        }
+        if ny >= 0.80 {
+            return Some((245.0, 158.0, 11.0, 1.0));
+        }
+        // Ruled text lines
+        if in_rrect(nx, ny, 0.29, 0.34, 0.42, 0.06, 0.03)
+            || in_rrect(nx, ny, 0.29, 0.48, 0.42, 0.06, 0.03)
+            || in_rrect(nx, ny, 0.29, 0.62, 0.28, 0.06, 0.03)
+        {
+            return Some((30.0, 58.0, 95.0, 1.0));
+        }
+        Some((56.0, 189.0, 248.0, 1.0))
+    })
+}
+
+/// Super Panel: Screenshot / Screenshot Pin (sky blue or coral red crop frame).
+fn render_sp_crop_icon(size: u32, pinned: bool) -> Vec<u8> {
+    let col = if pinned {
+        (244.0, 63.0, 94.0, 1.0)
+    } else {
+        (56.0, 189.0, 248.0, 1.0)
+    };
+    sample_icon(size, |nx, ny| {
+        let v_left = in_rrect(nx, ny, 0.22, 0.10, 0.09, 0.66, 0.03);
+        let h_top = in_rrect(nx, ny, 0.10, 0.22, 0.66, 0.09, 0.03);
+        let v_right = in_rrect(nx, ny, 0.69, 0.22, 0.09, 0.68, 0.03);
+        let h_bot = in_rrect(nx, ny, 0.22, 0.69, 0.68, 0.09, 0.03);
+        let pin_block = pinned && in_rrect(nx, ny, 0.56, 0.56, 0.34, 0.34, 0.07);
+        if pin_block || v_left || h_top || v_right || h_bot {
+            Some(col)
+        } else {
+            None
+        }
+    })
+}
+
+/// Super Panel: Color Picker (angled eyedropper with slate grip and coral gradient tube).
+fn render_sp_pipette_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        // Rotate by 45 deg so dropper aligns vertically in local space
+        let dx = nx - 0.5;
+        let dy = ny - 0.5;
+        let rx = dx * 0.707 + dy * 0.707 + 0.5;
+        let ry = -dx * 0.707 + dy * 0.707 + 0.5;
+        let bulb = in_rrect(rx, ry, 0.40, 0.10, 0.20, 0.22, 0.09);
+        let collar = in_rrect(rx, ry, 0.32, 0.29, 0.36, 0.08, 0.04);
+        let tube = in_rrect(rx, ry, 0.42, 0.36, 0.16, 0.46, 0.07);
+        if bulb || collar {
+            Some((120.0, 128.0, 142.0, 1.0))
+        } else if tube {
+            let t = ((ry - 0.36) / 0.46).clamp(0.0, 1.0);
+            Some((248.0 - 20.0 * t, 113.0 - 30.0 * t, 113.0 - 25.0 * t, 1.0))
+        } else {
+            None
+        }
+    })
+}
+
+/// Deterministic high-craft gradient badge for any third-party plugin without a custom `logo.png`.
+fn render_procedural_plugin_icon(seed: &str, size: u32) -> Vec<u8> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    const PALETTES: &[((f32, f32, f32), (f32, f32, f32))] = &[
+        ((59.0, 130.0, 246.0), (37.0, 99.0, 235.0)),   // Electric Blue
+        ((16.0, 185.0, 129.0), (5.0, 150.0, 105.0)),   // Emerald
+        ((139.0, 92.0, 246.0), (109.0, 40.0, 217.0)),  // Violet
+        ((245.0, 158.0, 11.0), (217.0, 119.0, 6.0)),   // Amber
+        ((244.0, 63.0, 94.0), (225.0, 29.0, 72.0)),    // Rose
+        ((6.0, 182.0, 212.0), (8.0, 145.0, 178.0)),    // Cyan
+        ((236.0, 72.0, 153.0), (190.0, 24.0, 93.0)),   // Pink
+        ((99.0, 102.0, 241.0), (67.0, 56.0, 202.0)),   // Indigo
+        ((249.0, 115.0, 22.0), (234.0, 88.0, 12.0)),   // Orange
+        ((20.0, 184.0, 166.0), (13.0, 148.0, 136.0)),  // Teal
+        ((168.0, 85.0, 247.0), (126.0, 34.0, 206.0)),  // Purple
+        ((14.0, 165.0, 233.0), (2.0, 132.0, 199.0)),   // Sky
+    ];
+    let (c1, c2) = PALETTES[(hash as usize) % PALETTES.len()];
+    let glyph = ((hash >> 8) as usize) % 6;
+
+    sample_icon(size, |nx, ny| {
+        if !in_rrect(nx, ny, 0.08, 0.08, 0.84, 0.84, 0.22) {
+            return None;
+        }
+        let dx = nx - 0.5;
+        let dy = ny - 0.5;
+        let in_mark = match glyph {
+            // 0: Four-point sparkle star
+            0 => (dx.abs().powf(0.6) + dy.abs().powf(0.6)) <= 0.44,
+            // 1: Diamond prism with inner ring
+            1 => {
+                let md = dx.abs() + dy.abs();
+                (0.14..=0.30).contains(&md)
+            }
+            // 2: Stacked layers
+            2 => {
+                in_rrect(nx, ny, 0.26, 0.28, 0.48, 0.11, 0.05)
+                    || in_rrect(nx, ny, 0.26, 0.45, 0.48, 0.11, 0.05)
+                    || in_rrect(nx, ny, 0.26, 0.62, 0.34, 0.11, 0.05)
+            }
+            // 3: 2x2 Bento grid tiles
+            3 => {
+                in_rrect(nx, ny, 0.26, 0.26, 0.20, 0.20, 0.05)
+                    || in_rrect(nx, ny, 0.54, 0.26, 0.20, 0.20, 0.05)
+                    || in_rrect(nx, ny, 0.26, 0.54, 0.20, 0.20, 0.05)
+                    || in_rrect(nx, ny, 0.54, 0.54, 0.20, 0.20, 0.05)
+            }
+            // 4: Concentric target ring
+            4 => {
+                let d = (dx * dx + dy * dy).sqrt();
+                (0.18..=0.28).contains(&d) || d <= 0.09
+            }
+            // 5: Bold diagonal bolt / chevron
+            _ => {
+                let d1 = (dx + dy * 0.65).abs();
+                (0.24..=0.76).contains(&ny) && d1 <= 0.095
+            }
+        };
+        if in_mark {
+            Some((255.0, 255.0, 255.0, 0.96))
+        } else {
+            let t = (nx * 0.4 + ny * 0.6).clamp(0.0, 1.0);
+            Some((
+                c1.0 + (c2.0 - c1.0) * t,
+                c1.1 + (c2.1 - c1.1) * t,
+                c1.2 + (c2.2 - c1.2) * t,
+                1.0,
+            ))
         }
     })
 }

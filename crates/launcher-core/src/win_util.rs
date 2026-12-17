@@ -14,8 +14,8 @@ use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
-    MONITORINFOEXW, MonitorFromPoint,
+    EnumDisplayMonitors, GetDC, GetMonitorInfoW, GetPixel, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST,
+    MONITORINFOEXW, MonitorFromPoint, ReleaseDC,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
@@ -40,11 +40,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
     HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetLayeredWindowAttributes,
-    SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow, TranslateMessage,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_USER, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+    WindowFromPoint,
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -865,6 +867,375 @@ impl Drop for GlobalHotkeyHook {
         HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
         HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = HOOK_SINK.lock() {
+            *guard = None;
+        }
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Super Panel System Utilities (Cursor, Foreground Process, Show Desktop, Lock, Color Picker)
+// ---------------------------------------------------------------------------
+
+/// Returns the current mouse cursor position `(x, y)` in physical screen pixels.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt: POINT = std::mem::zeroed();
+        if GetCursorPos(&mut pt) != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns the process executable filename (e.g. `"chrome.exe"`) of the current foreground window.
+pub fn foreground_process_name() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        query_process_name(pid)
+    }
+}
+
+/// Returns the process executable filename of the window under screen coordinate `(x, y)`.
+fn process_at_point(x: i32, y: i32) -> (u32, Option<String>) {
+    unsafe {
+        let hwnd = WindowFromPoint(POINT { x, y });
+        let target = if hwnd.is_null() {
+            GetForegroundWindow()
+        } else {
+            hwnd
+        };
+        if target.is_null() {
+            return (0, None);
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(target, &mut pid);
+        (pid, query_process_name(pid))
+    }
+}
+
+/// Toggles showing the Windows desktop (`Win + D`).
+pub fn show_desktop() {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: b'D' as u16,
+                    wScan: 0,
+                    dwFlags: 0,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: b'D' as u16,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+/// Locks the Windows workstation immediately.
+pub fn lock_workstation() {
+    unsafe extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+    unsafe {
+        let _ = LockWorkStation();
+    }
+}
+
+/// Reads the RGB pixel color at physical screen coordinates `(x, y)`.
+pub fn sample_screen_pixel(x: i32, y: i32) -> Option<(u8, u8, u8)> {
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            return None;
+        }
+        let color = GetPixel(hdc, x, y);
+        ReleaseDC(std::ptr::null_mut(), hdc);
+        if color == u32::MAX {
+            return None;
+        }
+        let r = (color & 0xFF) as u8;
+        let g = ((color >> 8) & 0xFF) as u8;
+        let b = ((color >> 16) & 0xFF) as u8;
+        Some((r, g, b))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Low-Level Global Mouse Hook (WH_MOUSE_LL) for Super Panel
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct MouseTriggerEvent {
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub fg_process: Option<String>,
+}
+
+/// `0 = Disabled`, `1 = MiddleClick`, `2 = LongRightClick`, `3 = XButton1`, `4 = XButton2`
+static MOUSE_HOOK_MODE: AtomicU32 = AtomicU32::new(0);
+static MOUSE_LONG_PRESS_MS: AtomicU32 = AtomicU32::new(300);
+static MOUSE_RBUTTON_DOWN: AtomicBool = AtomicBool::new(false);
+static MOUSE_RBUTTON_GEN: AtomicU32 = AtomicU32::new(0);
+static MOUSE_SWALLOW_NEXT_RUP: AtomicBool = AtomicBool::new(false);
+static MOUSE_RDOWN_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MOUSE_RDOWN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static MOUSE_HOOK_SINK: Mutex<Option<(Sender<MouseTriggerEvent>, cpui::Waker)>> = Mutex::new(None);
+static MOUSE_BLOCKED_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn is_blocked_or_self(x: i32, y: i32) -> (bool, Option<String>) {
+    let self_pid = std::process::id();
+    let (pid, proc_name) = process_at_point(x, y);
+    if pid == self_pid {
+        return (true, proc_name);
+    }
+    if let Some(ref name) = proc_name
+        && let Ok(blocked) = MOUSE_BLOCKED_APPS.try_lock()
+    {
+        let lower = name.to_ascii_lowercase();
+        if blocked.iter().any(|b| {
+            let b = b.trim().to_ascii_lowercase();
+            !b.is_empty() && (lower == b || lower == format!("{b}.exe"))
+        }) {
+            return (true, proc_name);
+        }
+    }
+    (false, proc_name)
+}
+
+fn emit_mouse_trigger(x: i32, y: i32, fg_process: Option<String>) {
+    if let Ok(guard) = MOUSE_HOOK_SINK.try_lock()
+        && let Some((ref tx, ref waker)) = *guard
+    {
+        let _ = tx.send(MouseTriggerEvent {
+            screen_x: x,
+            screen_y: y,
+            fg_process,
+        });
+        waker.wake();
+    }
+}
+
+unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 && lparam != 0 {
+        let mode = MOUSE_HOOK_MODE.load(Ordering::Relaxed);
+        if mode != 0 {
+            let ms = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+            let msg = wparam as u32;
+            let x = ms.pt.x;
+            let y = ms.pt.y;
+
+            match mode {
+                // Mode 1: Middle Click
+                1 if msg == WM_MBUTTONDOWN => {
+                    let (blocked, fg) = is_blocked_or_self(x, y);
+                    if !blocked {
+                        emit_mouse_trigger(x, y, fg);
+                    }
+                }
+                // Mode 2: Long Press Right Mouse Button
+                2 => match msg {
+                    WM_RBUTTONDOWN => {
+                        let (blocked, _) = is_blocked_or_self(x, y);
+                        if !blocked {
+                            let gen_id = MOUSE_RBUTTON_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                            MOUSE_RDOWN_X.store(x, Ordering::SeqCst);
+                            MOUSE_RDOWN_Y.store(y, Ordering::SeqCst);
+                            MOUSE_SWALLOW_NEXT_RUP.store(false, Ordering::SeqCst);
+                            MOUSE_RBUTTON_DOWN.store(true, Ordering::SeqCst);
+                            let delay_ms = MOUSE_LONG_PRESS_MS.load(Ordering::Relaxed).clamp(150, 1200);
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(delay_ms as u64));
+                                if MOUSE_RBUTTON_DOWN.load(Ordering::SeqCst)
+                                    && MOUSE_RBUTTON_GEN.load(Ordering::SeqCst) == gen_id
+                                {
+                                    let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
+                                    let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
+                                    let (cx, cy) = cursor_pos().unwrap_or((ox, oy));
+                                    if (cx - ox).abs() <= 12 && (cy - oy).abs() <= 12 {
+                                        let (still_blocked, fg) = is_blocked_or_self(cx, cy);
+                                        if !still_blocked {
+                                            MOUSE_SWALLOW_NEXT_RUP.store(true, Ordering::SeqCst);
+                                            emit_mouse_trigger(cx, cy, fg);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    WM_MOUSEMOVE => {
+                        if MOUSE_RBUTTON_DOWN.load(Ordering::Relaxed) {
+                            let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
+                            let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
+                            if (x - ox).abs() > 14 || (y - oy).abs() > 14 {
+                                // User is dragging with right button -> cancel long-press
+                                MOUSE_RBUTTON_DOWN.store(false, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    WM_RBUTTONUP => {
+                        MOUSE_RBUTTON_DOWN.store(false, Ordering::SeqCst);
+                        if MOUSE_SWALLOW_NEXT_RUP.swap(false, Ordering::SeqCst) {
+                            return 1;
+                        }
+                    }
+                    _ => {}
+                },
+                // Mode 3/4: XButton1 / XButton2
+                3 | 4 if msg == WM_XBUTTONDOWN => {
+                    let xbtn = (ms.mouseData >> 16) & 0xFFFF;
+                    let want = if mode == 3 { 1 } else { 2 };
+                    if xbtn == want {
+                        let (blocked, fg) = is_blocked_or_self(x, y);
+                        if !blocked {
+                            emit_mouse_trigger(x, y, fg);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+}
+
+/// Dedicated Win32 low-level mouse hook thread for Super Panel triggering.
+pub struct GlobalMouseHook {
+    thread_id: u32,
+    thread: Option<JoinHandle<()>>,
+    rx: Receiver<MouseTriggerEvent>,
+}
+
+impl GlobalMouseHook {
+    pub fn start(
+        mode: u32,
+        long_press_ms: u32,
+        blocked_apps: Vec<String>,
+        waker: cpui::Waker,
+    ) -> Option<Self> {
+        let (tx, rx) = mpsc::channel();
+        MOUSE_HOOK_MODE.store(mode, Ordering::SeqCst);
+        MOUSE_LONG_PRESS_MS.store(long_press_ms.clamp(150, 1200), Ordering::SeqCst);
+        MOUSE_RBUTTON_DOWN.store(false, Ordering::SeqCst);
+        MOUSE_SWALLOW_NEXT_RUP.store(false, Ordering::SeqCst);
+        if let Ok(mut b) = MOUSE_BLOCKED_APPS.lock() {
+            *b = blocked_apps;
+        }
+        if let Ok(mut guard) = MOUSE_HOOK_SINK.lock() {
+            *guard = Some((tx, waker));
+        }
+
+        let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
+        let thread = thread::Builder::new()
+            .name("rtools-ll-mouse".into())
+            .spawn(move || unsafe {
+                let mut msg: MSG = std::mem::zeroed();
+                let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+                let tid = GetCurrentThreadId();
+                let hmod = GetModuleHandleW(std::ptr::null());
+                let hook: HHOOK = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse_proc), hmod, 0);
+                if hook.is_null() {
+                    let _ = ready_tx.send(None);
+                    return;
+                }
+                let _ = ready_tx.send(Some(tid));
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                let _ = UnhookWindowsHookEx(hook);
+            })
+            .ok()?;
+
+        let tid = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .ok()
+            .flatten()?;
+
+        Some(Self {
+            thread_id: tid,
+            thread: Some(thread),
+            rx,
+        })
+    }
+
+    pub fn update_config(&self, mode: u32, long_press_ms: u32, blocked_apps: Vec<String>) {
+        MOUSE_HOOK_MODE.store(mode, Ordering::SeqCst);
+        MOUSE_LONG_PRESS_MS.store(long_press_ms.clamp(150, 1200), Ordering::SeqCst);
+        if let Ok(mut b) = MOUSE_BLOCKED_APPS.lock() {
+            *b = blocked_apps;
+        }
+    }
+
+    pub fn poll_triggered(&self) -> Option<MouseTriggerEvent> {
+        let mut latest = None;
+        while let Ok(evt) = self.rx.try_recv() {
+            latest = Some(evt);
+        }
+        latest
+    }
+}
+
+impl Drop for GlobalMouseHook {
+    fn drop(&mut self) {
+        MOUSE_HOOK_MODE.store(0, Ordering::SeqCst);
+        MOUSE_RBUTTON_DOWN.store(false, Ordering::SeqCst);
+        MOUSE_SWALLOW_NEXT_RUP.store(false, Ordering::SeqCst);
+        if let Ok(mut guard) = MOUSE_HOOK_SINK.lock() {
             *guard = None;
         }
         unsafe {

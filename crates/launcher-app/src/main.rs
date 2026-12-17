@@ -2,6 +2,8 @@
 
 mod app;
 mod settings_ui;
+mod store_ui;
+mod super_panel;
 
 use cpui::{Appearance, Color, Locale, Options, Theme};
 use cpui_desktop::{Acquired, SingleInstance};
@@ -51,7 +53,7 @@ fn main() -> Result<(), cpui::Error> {
     let settings = AppSettings::load();
     let app_icon = icon_util::generate_rtools_bitmap(64);
     let options = Options::new("RTools")
-        .size(800, 460)
+        .size(860, 460)
         .min_size(640, 220)
         .centered()
         .decorations(false)

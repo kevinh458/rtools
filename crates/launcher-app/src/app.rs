@@ -1,6 +1,7 @@
 use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use cpui::{
-    Align, App, AppControl, Bitmap, Color, CursorIcon, IconName, Key, Shortcut, Ui, Waker, Window,
+    Align, App, AppControl, Bitmap, Color, CursorIcon, IconName, Key, Options, Shortcut, Ui, Waker,
+    Window,
 };
 use cpui_desktop::{
     Event as HotkeyEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
@@ -17,10 +18,15 @@ use launcher_core::win_util;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use crate::settings_ui::SettingsViewState;
+use crate::settings_ui::{SettingsTab, SettingsViewState};
+use crate::store_ui::StoreUiState;
+use crate::super_panel::{
+    FLOAT_BALL_SIZE, FloatBallState, SUPER_PANEL_H, SUPER_PANEL_W, SuperPanelState,
+    float_ball_window, super_panel_window,
+};
 use crate::{rtools_dark_theme, rtools_light_theme, to_cpui_appearance};
 
-const WINDOW_WIDTH: f32 = 820.0;
+const WINDOW_WIDTH: f32 = 860.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -153,6 +159,7 @@ enum StoreBgEvent {
 pub struct RToolsApp {
     instance: Option<SingleInstance>,
     hotkey_hook: Option<win_util::GlobalHotkeyHook>,
+    mouse_hook: Option<win_util::GlobalMouseHook>,
     shortcuts: Option<GlobalShortcuts>,
     registered_hotkey: HotkeyPreset,
     last_hotkey_at: Option<Instant>,
@@ -160,11 +167,23 @@ pub struct RToolsApp {
     desktop_initialized: bool,
     logo_bitmap: Bitmap,
 
-    // Persistent user settings & Settings UI state
+    // Persistent user settings & Settings/Store/FloatBall/SuperPanel UI state
     settings: AppSettings,
     settings_view: SettingsViewState,
+    store_ui: StoreUiState,
+    float_ball: FloatBallState,
+    super_panel: SuperPanelState,
     applied_accent: AccentPreset,
     applied_appearance: AppearanceMode,
+
+    // Floating Ball & Super Panel orchestration flags
+    want_sync_float_ball: bool,
+    want_sync_mouse_hook: bool,
+    want_open_super_panel: Option<(i32, i32, Option<String>)>,
+    want_hide_super_panel: bool,
+    want_toggle_main_from_ball: bool,
+    want_show_main_from_panel: bool,
+    want_open_plugin_from_panel: Option<String>,
 
     // Native HWND & silky show/hide state
     main_hwnd: Option<isize>,
@@ -264,6 +283,11 @@ impl RToolsApp {
                 "preference".into(),
                 "设置".into(),
                 "偏好设置".into(),
+                "管理中心".into(),
+                "我的数据".into(),
+                "本地启动".into(),
+                "悬浮球".into(),
+                "超级面板".into(),
                 "云同步".into(),
                 "快捷键".into(),
                 "主题".into(),
@@ -279,7 +303,11 @@ impl RToolsApp {
             ],
         );
 
-        let app_index = AppIndex::new(settings.custom_scan_dirs.clone());
+        let app_index = AppIndex::new(
+            settings.custom_scan_dirs.clone(),
+            settings.local_launch_enabled,
+            settings.local_launch_items.clone(),
+        );
         let registered_hotkey = settings.hotkey;
         let applied_accent = settings.accent;
         let applied_appearance = settings.appearance;
@@ -289,6 +317,7 @@ impl RToolsApp {
         Self {
             instance,
             hotkey_hook: None,
+            mouse_hook: None,
             shortcuts: None,
             registered_hotkey,
             last_hotkey_at: None,
@@ -297,8 +326,18 @@ impl RToolsApp {
             logo_bitmap: icon_util::generate_rtools_bitmap(48),
             settings,
             settings_view: SettingsViewState::new(),
+            store_ui: StoreUiState::new(),
+            float_ball: FloatBallState::new(),
+            super_panel: SuperPanelState::new(),
             applied_accent,
             applied_appearance,
+            want_sync_float_ball: true,
+            want_sync_mouse_hook: true,
+            want_open_super_panel: None,
+            want_hide_super_panel: false,
+            want_toggle_main_from_ball: false,
+            want_show_main_from_panel: false,
+            want_open_plugin_from_panel: None,
             main_hwnd: None,
             main_pinned: false,
             last_window_height: 460.0,
@@ -495,18 +534,104 @@ impl RToolsApp {
         self.invalidate_grid();
     }
 
+    fn sync_mouse_hook(&mut self, waker: Waker) {
+        let mode = if self.settings.super_panel.enabled {
+            self.settings.super_panel.trigger.to_hook_mode()
+        } else {
+            0
+        };
+        let ms = self.settings.super_panel.long_press_ms;
+        let blocked = self.settings.super_panel.blocked_apps.clone();
+        if let Some(ref hook) = self.mouse_hook {
+            hook.update_config(mode, ms, blocked);
+        } else if mode != 0 {
+            self.mouse_hook = win_util::GlobalMouseHook::start(mode, ms, blocked, waker);
+        }
+    }
+
+    fn sync_float_ball_window(&mut self, app: &mut AppControl<'_>) {
+        let fb = float_ball_window();
+        let is_open = app.windows().contains(&fb);
+        if self.settings.float_ball_enabled {
+            if !is_open {
+                let mut opts = Options::new("RTools 悬浮球")
+                    .size(FLOAT_BALL_SIZE, FLOAT_BALL_SIZE)
+                    .decorations(false)
+                    .transparent(true)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .resizable(false)
+                    .focused(false);
+                if let Some((x, y)) = self.settings.float_ball_pos {
+                    opts = opts.position(x, y);
+                } else if let Some((mx, my, mw, mh)) = win_util::cursor_monitor_work_area() {
+                    let px = (mx + mw - 88).max(mx + 16) as f32;
+                    let py = (my + mh - 180).max(my + 48) as f32;
+                    opts = opts.position(px, py);
+                }
+                app.open_window(fb, opts);
+            } else if !app.is_window_visible(fb) {
+                app.show_window(fb);
+            }
+        } else if is_open {
+            app.close_window(fb);
+        }
+    }
+
+    fn open_super_panel_at(
+        &mut self,
+        app: &mut AppControl<'_>,
+        screen_x: i32,
+        screen_y: i32,
+        fg_process: Option<String>,
+    ) {
+        let sp = super_panel_window();
+        self.super_panel.prepare_show(screen_x, screen_y, fg_process);
+        if !app.windows().contains(&sp) {
+            let opts = Options::new("RTools 超级面板")
+                .size(SUPER_PANEL_W, SUPER_PANEL_H)
+                .decorations(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false);
+            app.open_window(sp, opts);
+        } else {
+            app.show_window(sp);
+            app.focus_window(sp);
+        }
+    }
+
     fn init_desktop_integrations(&mut self, app: &mut AppControl<'_>) {
         if self.desktop_initialized {
             return;
         }
         self.desktop_initialized = true;
         self.register_global_hotkey(app.waker());
+        self.sync_mouse_hook(app.waker());
+        self.sync_float_ball_window(app);
+        self.want_sync_float_ball = false;
+        self.want_sync_mouse_hook = false;
+
+        // Auto-start plugins marked with "跟随主程序同时启动运行"
+        let appearance = self.appearance_env_str();
+        let accent = self.accent_env_str();
+        for dp in &self.dynamic_plugins {
+            if !self.settings.is_plugin_disabled(&dp.manifest.id)
+                && self.settings.plugin_config(&dp.manifest.id).auto_start_with_app
+                && dp.manifest.is_window_mode()
+            {
+                let _ = dp.launch_window("", None, appearance, accent);
+            }
+        }
 
         let icon = icon_util::generate_rtools_bitmap(32);
         if let Ok(tray) = Tray::new("io.rtools.launcher", &icon) {
             let menu = TrayMenu::new()
                 .item(TrayItem::new("toggle", "显示 / 隐藏 RTools"))
-                .item(TrayItem::new("settings", "偏好设置与云同步…"))
+                .item(TrayItem::new("super_panel", "打开超级面板"))
+                .item(TrayItem::new("float_ball", "显示 / 隐藏悬浮球"))
+                .separator()
+                .item(TrayItem::new("settings", "管理中心与偏好设置…"))
                 .item(TrayItem::new("store", "插件应用市场"))
                 .item(TrayItem::new("rescan", "刷新系统应用索引"))
                 .separator()
@@ -916,8 +1041,9 @@ impl RToolsApp {
                 }
                 h.clamp(220.0, 560.0)
             }
-            ViewMode::Settings => 580.0,
-            ViewMode::DynamicPlugin(_) | ViewMode::Store => 576.0,
+            ViewMode::Settings => 600.0,
+            ViewMode::Store => 600.0,
+            ViewMode::DynamicPlugin(_) => 576.0,
         }
     }
 
@@ -1089,6 +1215,7 @@ impl RToolsApp {
     fn render_grid_tile(
         ui: &mut Ui<'_>,
         action: &GridAction,
+        dynamic_plugins: &[InstalledDynamicPlugin],
         selected: bool,
         tile_w: f32,
         waker: Option<Waker>,
@@ -1148,12 +1275,21 @@ impl RToolsApp {
                     .truncate();
             }
             GridAction::DynamicPlugin {
+                index,
                 id,
                 name,
                 badge_tag,
                 ..
             } => {
-                let bmp = icon_util::get_plugin_bitmap(id);
+                let bmp = if let Some(dp) = dynamic_plugins.get(*index) {
+                    icon_util::get_plugin_bitmap_for(
+                        &dp.manifest.id,
+                        Some(&dp.dir),
+                        Some(&dp.manifest.icon),
+                    )
+                } else {
+                    icon_util::get_plugin_bitmap(id)
+                };
                 ui.image(&bmp).size(36, 36);
                 let label = if let Some(tag) = badge_tag {
                     format!("{}·{tag}", truncate_chars(name, 4))
@@ -1249,6 +1385,7 @@ impl RToolsApp {
                                     if Self::render_grid_tile(
                                         ui,
                                         item,
+                                        &self.dynamic_plugins,
                                         is_sel,
                                         tile_w,
                                         waker.clone(),
@@ -1284,6 +1421,7 @@ impl RToolsApp {
                                     if Self::render_grid_tile(
                                         ui,
                                         item,
+                                        &self.dynamic_plugins,
                                         is_sel,
                                         tile_w,
                                         waker.clone(),
@@ -1305,296 +1443,69 @@ impl RToolsApp {
 
     fn render_store(&mut self, ui: &mut Ui<'_>) {
         let waker = Some(ui.waker());
-        let t = ui.theme();
-
         if !self.store_auto_fetched && self.remote_registry.is_none() && !self.store_loading {
             self.fetch_remote_registry(waker.clone());
         }
 
-        let installed_versions: std::collections::HashMap<String, String> = self
-            .dynamic_plugins
-            .iter()
-            .map(|d| (d.manifest.id.clone(), d.manifest.version.clone()))
-            .collect();
-        let remote_by_id: std::collections::HashMap<String, RemotePluginEntry> = self
-            .remote_registry
-            .as_ref()
-            .map(|r| {
-                r.plugins
-                    .iter()
-                    .map(|p| (p.id.clone(), p.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let updatable_entries: Vec<RemotePluginEntry> = self
-            .remote_registry
-            .as_ref()
-            .map(|r| {
-                r.plugins
-                    .iter()
-                    .filter(|e| {
-                        installed_versions
-                            .get(&e.id)
-                            .is_some_and(|v| store::is_newer_version(v, &e.version))
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let installable_entries: Vec<RemotePluginEntry> = self
-            .remote_registry
-            .as_ref()
-            .map(|r| {
-                r.plugins
-                    .iter()
-                    .filter(|e| !installed_versions.contains_key(&e.id))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        let act = self.store_ui.render(
+            ui,
+            &mut self.settings,
+            &self.logo_bitmap,
+            &self.dynamic_plugins,
+            self.remote_registry.as_ref(),
+            &mut self.store_settings,
+            self.store_loading,
+            &self.store_status,
+        );
 
-        let mut trigger_batch_update = false;
-        let mut trigger_batch_install = false;
-        let mut to_install_from_installed: Option<RemotePluginEntry> = None;
-
-        ui.column().fill().p(14).gap(10).children(|ui| {
-            ui.row().w_fill().items_center().gap(8).children(|ui| {
-                ui.text("远程插件应用市场").font_semibold();
-                ui.badge("独立进程 · 空闲 0 MB").primary();
-                ui.spacer();
-                if !installable_entries.is_empty()
-                    && ui
-                        .button(format!("一键安装全部 ({})", installable_entries.len()))
-                        .primary()
-                        .small()
-                        .clicked()
-                    && !self.store_loading
-                {
-                    trigger_batch_install = true;
-                }
-                if !updatable_entries.is_empty()
-                    && ui
-                        .button(format!("一键更新全部 ({})", updatable_entries.len()))
-                        .primary()
-                        .small()
-                        .clicked()
-                    && !self.store_loading
-                {
-                    trigger_batch_update = true;
-                }
-                if ui.button("打开目录").outline().small().clicked() {
-                    let dir = launcher_core::plugins_dir();
-                    let _ = win_util::shell_open(&dir.to_string_lossy());
-                }
-                if ui.button("刷新已装").outline().small().clicked() {
+        if act.fetch_registry {
+            self.fetch_remote_registry(waker.clone());
+        }
+        if act.save_store_settings {
+            let _ = launcher_core::save_json("store_settings.json", &self.store_settings);
+            self.show_toast("插件源配置已保存");
+        }
+        if act.reload_installed {
+            self.reload_dynamic_plugins();
+            self.show_toast(format!(
+                "已加载 {} 个外部 Rust 插件",
+                self.dynamic_plugins.len()
+            ));
+        }
+        if let Some(entry) = act.install_entry {
+            self.install_remote(entry, waker.clone());
+        }
+        if let Some(id) = act.uninstall_id {
+            match store::uninstall_plugin(&id) {
+                Ok(()) => {
                     self.reload_dynamic_plugins();
-                    self.show_toast(format!(
-                        "已加载 {} 个外部 Rust 插件",
-                        self.dynamic_plugins.len()
-                    ));
+                    self.show_toast(format!("已卸载插件 {id}"));
                 }
-            });
-
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text("插件源:").text_sm().muted().w(52);
-                ui.text_input(&mut self.store_settings.registry_url)
-                    .placeholder("Cloudflare Pages (*.pages.dev) / GitHub Raw / 本地路径")
-                    .small()
-                    .w_fill();
-                if ui
-                    .button(if self.store_loading { "处理中…" } else { "检查更新/刷新" })
-                    .primary()
-                    .small()
-                    .clicked()
-                    && !self.store_loading
-                {
-                    self.fetch_remote_registry(waker.clone());
-                }
-            });
-
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                ui.text("加速前缀:").text_sm().muted().w(52);
-                ui.text_input(&mut self.store_settings.mirror_prefix)
-                    .placeholder("可选（留空默认直连，GitHub 直连超时时自动回退内置加速镜像）")
-                    .small()
-                    .w_fill();
-                if ui.button("保存源配置").outline().small().clicked() {
-                    let _ = launcher_core::save_json("store_settings.json", &self.store_settings);
-                    self.show_toast("插件源配置已保存");
-                }
-            });
-
-            ui.text(&self.store_status).text_sm().muted();
-            ui.separator();
-
-            if !self.dynamic_plugins.is_empty() {
-                ui.text(format_args!(
-                    "已安装的插件 ({})",
-                    self.dynamic_plugins.len()
-                ))
-                .font_semibold();
-                let mut open_dyn: Option<usize> = None;
-                let mut remove_id: Option<String> = None;
-                for (i, dp) in self.dynamic_plugins.iter().enumerate() {
-                    let remote_update = remote_by_id
-                        .get(&dp.manifest.id)
-                        .filter(|re| store::is_newer_version(&dp.manifest.version, &re.version));
-                    let bmp = icon_util::get_plugin_bitmap(&dp.manifest.id);
-                    ui.row()
-                        .w_fill()
-                        .px(10)
-                        .py(6)
-                        .gap(8)
-                        .items_center()
-                        .bg_surface()
-                        .rounded_md()
-                        .children(|ui| {
-                            ui.image(&bmp).size(22, 22);
-                            ui.text(&dp.manifest.name).font_semibold();
-                            ui.badge(format_args!("v{}", dp.manifest.version));
-                            if let Some(re) = remote_update {
-                                ui.badge(format_args!("新版 v{}", re.version)).primary();
-                            }
-                            ui.text(&dp.manifest.description)
-                                .text_sm()
-                                .muted()
-                                .w_fill()
-                                .truncate();
-                            if let Some(re) = remote_update
-                                && ui.button("更新").primary().small().clicked()
-                                && !self.store_loading
-                            {
-                                to_install_from_installed = Some(re.clone());
-                            }
-                            if ui.button("运行").outline().small().clicked() {
-                                open_dyn = Some(i);
-                            }
-                            if ui.button("卸载").danger().small().clicked() {
-                                remove_id = Some(dp.manifest.id.clone());
-                            }
-                        });
-                }
-                if let Some(idx) = open_dyn {
-                    self.open_dynamic_plugin(idx, "");
-                    return;
-                }
-                if let Some(id) = remove_id {
-                    match store::uninstall_plugin(&id) {
-                        Ok(()) => {
-                            self.reload_dynamic_plugins();
-                            self.show_toast(format!("已卸载插件 {id}"));
-                        }
-                        Err(e) => self.show_toast(e),
-                    }
-                }
-                ui.separator();
+                Err(e) => self.show_toast(e),
             }
-
-            if let Some(ref reg) = self.remote_registry {
-                let entries = reg.plugins.clone();
-                if entries.is_empty() {
-                    ui.text("远程插件源中暂无插件条目").muted();
-                } else {
-                    let mut to_install: Option<RemotePluginEntry> = None;
-                    let mut to_uninstall: Option<String> = None;
-
-                    ui.list(entries.len()).row_height(58).fill().show(|ui, i| {
-                        let e = &entries[i];
-                        let installed_ver = installed_versions.get(&e.id);
-                        let has_update = installed_ver
-                            .is_some_and(|v| store::is_newer_version(v, &e.version));
-                        let bmp = icon_util::get_plugin_bitmap(&e.id);
-                        let bg = if i % 2 == 1 {
-                            t.background.mix(t.foreground, 0.025)
-                        } else {
-                            t.background
-                        };
-                        ui.row()
-                            .fill()
-                            .px(10)
-                            .gap(10)
-                            .items_center()
-                            .bg(bg)
-                            .children(|ui| {
-                                ui.image(&bmp).size(30, 30);
-                                ui.column().w_fill().gap(2).children(|ui| {
-                                    ui.row().gap(6).items_center().children(|ui| {
-                                        ui.text(&e.name).font_semibold();
-                                        if let Some(cur) = installed_ver {
-                                            if has_update {
-                                                ui.badge(format_args!("v{cur} → v{}", e.version))
-                                                    .primary();
-                                            } else {
-                                                ui.badge(format_args!("v{} · 已安装", e.version));
-                                            }
-                                        } else {
-                                            ui.badge(format_args!("v{}", e.version));
-                                        }
-                                        if !e.badge.is_empty() {
-                                            ui.badge(&e.badge);
-                                        }
-                                        if e.size_kb > 0 {
-                                            ui.text(format_args!("{} KB", e.size_kb))
-                                                .text_sm()
-                                                .muted();
-                                        }
-                                    });
-                                    ui.text(&e.description).text_sm().muted().truncate();
-                                });
-                                if installed_ver.is_some() {
-                                    if has_update {
-                                        if ui.button("更新").primary().small().clicked()
-                                            && !self.store_loading
-                                        {
-                                            to_install = Some(e.clone());
-                                        }
-                                    } else if ui.button("重装").outline().small().clicked()
-                                        && !self.store_loading
-                                    {
-                                        to_install = Some(e.clone());
-                                    }
-                                    if ui.button("卸载").danger().small().clicked() {
-                                        to_uninstall = Some(e.id.clone());
-                                    }
-                                } else if ui.button("下载安装").primary().small().clicked()
-                                    && !self.store_loading
-                                {
-                                    to_install = Some(e.clone());
-                                }
-                            });
-                    });
-
-                    if let Some(entry) = to_install {
-                        self.install_remote(entry, waker.clone());
-                    }
-                    if let Some(id) = to_uninstall {
-                        let _ = store::uninstall_plugin(&id);
-                        self.reload_dynamic_plugins();
-                        self.show_toast(format!("已卸载 {id}"));
-                    }
-                }
-            } else {
-                ui.column()
-                    .w_fill()
-                    .p(12)
-                    .gap(6)
-                    .bg_surface()
-                    .rounded_md()
-                    .children(|ui| {
-                        ui.text("正在连接官方插件市场…").font_semibold();
-                        ui.text("支持 Cloudflare Pages 国内免代理直连与 GitHub Releases 镜像自动回退。")
-                            .text_sm()
-                            .muted();
-                    });
-            }
-        });
-
-        if trigger_batch_install {
-            self.batch_install_plugins(installable_entries, "安装", waker.clone());
-        } else if trigger_batch_update {
-            self.batch_install_plugins(updatable_entries, "更新", waker.clone());
-        } else if let Some(entry) = to_install_from_installed {
-            self.install_remote(entry, waker);
+        }
+        if !act.batch_install.is_empty() {
+            self.batch_install_plugins(act.batch_install, "安装", waker.clone());
+        } else if !act.batch_update.is_empty() {
+            self.batch_install_plugins(act.batch_update, "更新", waker.clone());
+        }
+        if let Some((idx, init_q)) = act.open_dynamic {
+            self.open_dynamic_plugin(idx, &init_q);
+            return;
+        }
+        if act.open_settings {
+            self.settings_view.active_tab = SettingsTab::General;
+            self.mode = ViewMode::Settings;
+        } else if act.open_my_data {
+            self.settings_view.active_tab = SettingsTab::MyData;
+            self.settings_view.stats_dirty = true;
+            self.mode = ViewMode::Settings;
+        }
+        if act.settings_changed {
+            self.invalidate_grid();
+        }
+        if let Some(m) = act.toast {
+            self.show_toast(m);
         }
     }
 
@@ -1675,6 +1586,18 @@ impl RToolsApp {
 }
 
 impl App for RToolsApp {
+    fn close_requested(&mut self, window: Window) -> bool {
+        if window == float_ball_window() {
+            self.settings.float_ball_enabled = false;
+            let _ = self.settings.save();
+            return true;
+        }
+        if window == super_panel_window() {
+            return true;
+        }
+        true
+    }
+
     fn update(&mut self, app: &mut AppControl<'_>) {
         self.init_desktop_integrations(app);
         self.app_index.poll_auto_refresh(Some(app.waker()));
@@ -1682,6 +1605,43 @@ impl App for RToolsApp {
         if self.want_hotkey_reload || self.registered_hotkey != self.settings.hotkey {
             self.want_hotkey_reload = false;
             self.register_global_hotkey(app.waker());
+        }
+        if self.want_sync_mouse_hook {
+            self.want_sync_mouse_hook = false;
+            self.sync_mouse_hook(app.waker());
+        }
+        if self.want_sync_float_ball {
+            self.want_sync_float_ball = false;
+            self.sync_float_ball_window(app);
+        }
+
+        // Poll global mouse hook for Super Panel activation
+        if let Some(ref hook) = self.mouse_hook
+            && let Some(evt) = hook.poll_triggered()
+        {
+            self.want_open_super_panel = Some((evt.screen_x, evt.screen_y, evt.fg_process));
+        }
+
+        if let Some((sx, sy, fg)) = self.want_open_super_panel.take() {
+            self.open_super_panel_at(app, sx, sy, fg);
+        }
+        if self.want_hide_super_panel {
+            self.want_hide_super_panel = false;
+            let sp = super_panel_window();
+            if app.windows().contains(&sp) {
+                app.hide_window(sp);
+            }
+        }
+        if let Some(pid) = self.want_open_plugin_from_panel.take()
+            && let Some(idx) = self
+                .dynamic_plugins
+                .iter()
+                .position(|d| d.manifest.id == pid)
+        {
+            self.open_dynamic_plugin(idx, "");
+            if matches!(self.mode, ViewMode::DynamicPlugin(_)) {
+                self.want_show_main_from_panel = true;
+            }
         }
 
         if let Some(sync_msg) = self.settings_view.poll(&mut self.settings) {
@@ -1735,6 +1695,16 @@ impl App for RToolsApp {
         for act in tray_actions {
             match act.as_str() {
                 "toggle" => tray_toggle = true,
+                "super_panel" => {
+                    let (cx, cy) = win_util::cursor_pos().unwrap_or((600, 400));
+                    let fg = win_util::foreground_process_name();
+                    self.open_super_panel_at(app, cx, cy, fg);
+                }
+                "float_ball" => {
+                    self.settings.float_ball_enabled = !self.settings.float_ball_enabled;
+                    let _ = self.settings.save();
+                    self.sync_float_ball_window(app);
+                }
                 "settings" => {
                     self.leave_current_plugin();
                     self.mode = ViewMode::Settings;
@@ -1772,6 +1742,15 @@ impl App for RToolsApp {
         let just_shown = self
             .shown_at
             .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
+
+        if self.want_show_main_from_panel {
+            self.want_show_main_from_panel = false;
+            show_and_focus = true;
+        }
+        if self.want_toggle_main_from_ball {
+            self.want_toggle_main_from_ball = false;
+            hotkey_toggle = true;
+        }
 
         if show_and_focus {
             self.prepare_show_main(app);
@@ -1863,6 +1842,60 @@ impl App for RToolsApp {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // Dispatch secondary windows: Floating Ball & Super Panel
+        if ui.window() == float_ball_window() {
+            let hwnd = extract_hwnd(ui);
+            let act = self.float_ball.render(ui, &self.logo_bitmap, hwnd);
+            if let Some(pos) = act.pos_changed {
+                self.settings.float_ball_pos = Some(pos);
+                let _ = self.settings.save();
+            }
+            if act.toggle_main {
+                self.want_toggle_main_from_ball = true;
+                ui.waker().wake();
+            }
+            if act.open_super_panel {
+                let (cx, cy) = win_util::cursor_pos().unwrap_or((600, 400));
+                let fg = win_util::foreground_process_name();
+                self.want_open_super_panel = Some((cx, cy, fg));
+                ui.waker().wake();
+            }
+            return;
+        }
+
+        if ui.window() == super_panel_window() {
+            let hwnd = extract_hwnd(ui);
+            let waker = Some(ui.waker());
+            let act = self.super_panel.render(
+                ui,
+                &mut self.settings,
+                &self.logo_bitmap,
+                &self.dynamic_plugins,
+                hwnd,
+                waker,
+            );
+            if act.settings_changed {
+                self.want_sync_mouse_hook = true;
+            }
+            if let Some(m) = act.toast {
+                self.show_toast(m);
+            }
+            if let Some(pid) = act.launch_plugin_id {
+                self.want_open_plugin_from_panel = Some(pid);
+                ui.waker().wake();
+            }
+            if act.open_main_search {
+                self.leave_current_plugin();
+                self.want_show_main_from_panel = true;
+                ui.waker().wake();
+            }
+            if act.hide_panel {
+                self.want_hide_super_panel = true;
+                ui.hide_window();
+            }
+            return;
+        }
+
         if self.applied_accent != self.settings.accent {
             self.applied_accent = self.settings.accent;
             ui.set_themes(
@@ -2314,60 +2347,159 @@ impl App for RToolsApp {
                             }
                         }
                         ViewMode::Store => {
-                            let back_resp = ui
-                                .button("")
-                                .icon(IconName::ArrowLeft)
-                                .icon_only()
-                                .ghost()
-                                .small()
-                                .response();
-                            if back_resp.hovered() {
-                                ui.set_cursor(CursorIcon::Pointer);
+                            let pill_bg = if t.is_dark() {
+                                Color::hex(0x303036)
+                            } else {
+                                t.muted
+                            };
+                            let active_pill = if t.is_dark() {
+                                Color::hex(0x45454e)
+                            } else {
+                                t.background
+                            };
+                            // uTools-style top switcher capsule: [管理中心 | 插件应用市场 ×] (Screenshot 6)
+                            ui.row()
+                                .h(34)
+                                .px(4)
+                                .gap(2)
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .items_center()
+                                .children(|ui| {
+                                    let (_, mgmt_resp) = ui
+                                        .row()
+                                        .h(28)
+                                        .px(10)
+                                        .gap(6)
+                                        .rounded_full()
+                                        .items_center()
+                                        .hover(|s| s.bg(active_pill.alpha(0.7)))
+                                        .children_with_response(|ui| {
+                                            ui.image(&self.logo_bitmap).size(18, 18);
+                                            ui.text("管理中心").text_sm().font_medium();
+                                        });
+                                    if mgmt_resp.hovered() {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if mgmt_resp.clicked() {
+                                        self.mode = ViewMode::Settings;
+                                    }
+
+                                    ui.row()
+                                        .h(28)
+                                        .px(10)
+                                        .gap(6)
+                                        .rounded_full()
+                                        .bg(active_pill)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.text("插件应用市场").text_sm().font_semibold();
+                                            let x_resp = ui
+                                                .button("")
+                                                .icon(IconName::Close)
+                                                .icon_only()
+                                                .ghost()
+                                                .small()
+                                                .tooltip("返回主搜索框 (Esc)")
+                                                .response();
+                                            if x_resp.hovered() {
+                                                ui.set_cursor(CursorIcon::Pointer);
+                                            }
+                                            if x_resp.clicked() {
+                                                self.leave_current_plugin();
+                                                self.want_focus_input = true;
+                                            }
+                                        });
+                                });
+
+                            // Market search input (Screenshot 6: "搜索 N 款插件应用...")
+                            let plugin_total = self
+                                .remote_registry
+                                .as_ref()
+                                .map_or(self.dynamic_plugins.len(), |r| r.plugins.len());
+                            let search_ph = format!("搜索 {plugin_total} 款插件应用...");
+                            let prev_sq = self.store_ui.search_query.clone();
+                            ui.text_input(&mut self.store_ui.search_query)
+                                .placeholder(search_ph)
+                                .unframed()
+                                .w_fill();
+                            if self.store_ui.search_query != prev_sq
+                                && !self.store_ui.search_query.trim().is_empty()
+                            {
+                                self.store_ui.selected_plugin_id = None;
                             }
-                            if back_resp.clicked() {
-                                self.leave_current_plugin();
-                                self.want_focus_input = true;
-                                return;
-                            }
-                            let store_bmp = icon_util::get_plugin_bitmap("store");
-                            ui.image(&store_bmp).size(26, 26);
-                            ui.text("RTools 插件应用市场").font_semibold();
-                            ui.spacer();
+
                             self.render_main_pin_button(ui);
-                            let close_resp = ui
-                                .button("")
-                                .icon(IconName::Close)
-                                .icon_only()
-                                .ghost()
-                                .small()
-                                .response();
-                            if close_resp.hovered() {
+                            let (_, logo_resp) = ui
+                                .row()
+                                .size(34, 34)
+                                .rounded_full()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(t.muted))
+                                .children_with_response(|ui| {
+                                    ui.image(&self.logo_bitmap).size(24, 24);
+                                });
+                            ui.tooltip(&logo_resp, "返回首页");
+                            if logo_resp.hovered() {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
-                            if close_resp.clicked() {
+                            if logo_resp.clicked() {
                                 self.leave_current_plugin();
                                 self.want_focus_input = true;
                             }
                         }
                         ViewMode::Settings => {
-                            let back_resp = ui
-                                .button("")
-                                .icon(IconName::ArrowLeft)
-                                .icon_only()
-                                .ghost()
-                                .small()
-                                .tooltip("返回搜索首页 (Esc)")
-                                .response();
-                            if back_resp.hovered() {
-                                ui.set_cursor(CursorIcon::Pointer);
-                            }
-                            if back_resp.clicked() {
-                                self.leave_current_plugin();
-                                self.want_focus_input = true;
-                                return;
-                            }
-                            ui.image(&self.logo_bitmap).size(24, 24);
-                            ui.text("RTools 个人中心与偏好设置").font_semibold();
+                            let pill_bg = if t.is_dark() {
+                                Color::hex(0x303036)
+                            } else {
+                                t.muted
+                            };
+                            let active_pill = if t.is_dark() {
+                                Color::hex(0x45454e)
+                            } else {
+                                t.background
+                            };
+                            // uTools-style top switcher capsule: [管理中心 | 插件应用市场] (Screenshot 1)
+                            ui.row()
+                                .h(34)
+                                .px(4)
+                                .gap(2)
+                                .rounded_full()
+                                .bg(pill_bg)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.row()
+                                        .h(28)
+                                        .px(10)
+                                        .gap(6)
+                                        .rounded_full()
+                                        .bg(active_pill)
+                                        .items_center()
+                                        .children(|ui| {
+                                            ui.image(&self.logo_bitmap).size(18, 18);
+                                            ui.text("管理中心").text_sm().font_semibold();
+                                        });
+
+                                    let (_, store_resp) = ui
+                                        .row()
+                                        .h(28)
+                                        .px(10)
+                                        .gap(4)
+                                        .rounded_full()
+                                        .items_center()
+                                        .hover(|s| s.bg(active_pill.alpha(0.7)))
+                                        .children_with_response(|ui| {
+                                            ui.text("插件应用市场").text_sm().muted();
+                                        });
+                                    if store_resp.hovered() {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if store_resp.clicked() {
+                                        self.mode = ViewMode::Store;
+                                    }
+                                });
+
                             ui.spacer();
                             self.render_main_pin_button(ui);
                             let close_resp = ui
@@ -2425,6 +2557,27 @@ impl App for RToolsApp {
                                 waker.clone(),
                             );
                         }
+                        if act.local_launch_changed {
+                            self.app_index.set_local_launch(
+                                self.settings.local_launch_enabled,
+                                self.settings.local_launch_items.clone(),
+                                waker.clone(),
+                            );
+                            self.invalidate_grid();
+                        }
+                        if act.float_ball_changed {
+                            self.want_sync_float_ball = true;
+                            ui.waker().wake();
+                        }
+                        if act.super_panel_changed {
+                            self.want_sync_mouse_hook = true;
+                            ui.waker().wake();
+                        }
+                        if act.preview_super_panel {
+                            let (cx, cy) = win_util::cursor_pos().unwrap_or((600, 400));
+                            self.want_open_super_panel = Some((cx, cy, None));
+                            ui.waker().wake();
+                        }
                         if act.rescan_apps {
                             self.app_index.trigger_rescan(waker.clone());
                             self.show_toast("正在重新扫描系统与已安装应用…");
@@ -2432,7 +2585,11 @@ impl App for RToolsApp {
                         if act.plugins_toggled {
                             self.invalidate_grid();
                         }
-                        if act.open_store {
+                        if let Some(pid) = act.open_store_plugin {
+                            self.store_ui.select_plugin(pid);
+                            self.mode = ViewMode::Store;
+                        } else if act.open_store {
+                            self.store_ui.selected_plugin_id = None;
                             self.mode = ViewMode::Store;
                         }
                         if let Some(i) = act.open_dynamic {

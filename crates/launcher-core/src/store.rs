@@ -40,6 +40,9 @@ pub struct RemotePluginEntry {
     pub author: String,
     #[serde(default)]
     pub badge: String,
+    /// Optional icon URL or built-in icon key.
+    #[serde(default)]
+    pub icon: String,
     #[serde(default)]
     pub mode: String,
     pub keywords: Vec<String>,
@@ -239,6 +242,25 @@ pub fn install_remote_plugin(
         format!("替换插件二进制失败: {e}")
     })?;
 
+    let mut saved_icon = entry.icon.clone();
+    if entry.icon.starts_with("http://") || entry.icon.starts_with("https://") {
+        if let Ok(icon_resp) = http_get_with_fallback(&entry.icon, mirror_prefix, 15, false) {
+            let mut icon_bytes = Vec::new();
+            if icon_resp
+                .into_reader()
+                .take(2 * 1024 * 1024)
+                .read_to_end(&mut icon_bytes)
+                .is_ok()
+                && icon_bytes.len() > 8
+            {
+                let icon_path = plugin_dir.join("logo.png");
+                if std::fs::write(&icon_path, &icon_bytes).is_ok() {
+                    saved_icon = "logo.png".to_string();
+                }
+            }
+        }
+    }
+
     let manifest = DynamicPluginManifest {
         id: entry.id.clone(),
         name: entry.name.clone(),
@@ -246,6 +268,7 @@ pub fn install_remote_plugin(
         description: entry.description.clone(),
         author: entry.author.clone(),
         badge: entry.badge.clone(),
+        icon: saved_icon,
         mode: entry.mode.clone(),
         keywords: entry.keywords.clone(),
         matchers: entry.matchers.clone(),
