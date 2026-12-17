@@ -1,19 +1,19 @@
 # RTools 插件开发与云同步数据存储规范
 
-RTools 的插件体系在设计上全面参考了 [uTools 开发者文档](https://www.u-tools.cn/docs/)，同时保持纯 Rust + CPUI 零显存、低内存占用的原生桌面性能优势。
+RTools 面向高效桌面扩展场景构建了统一的原生插件与数据存储体系，全程保持纯 Rust + CPUI 零显存、低内存占用的原生桌面性能优势。
 
 ---
 
-## 一、核心架构对照（RTools vs uTools）
+## 一、核心架构能力一览
 
-| uTools 概念 | RTools 对应能力 | 说明 |
+| 模块概念 | RTools 对应能力 | 说明 |
 | :--- | :--- | :--- |
-| `plugin.json` (`features` / `cmds`) | `PluginMeta` + `ContentMatcher` / `DynamicPluginManifest` | 支持关键词、拼音、内容智能匹配（JSON / IP / Hosts / 兜底文本） |
-| `onPluginEnter` / `onPluginOut` | `BuiltinPlugin::on_enter` / `on_exit` | 插件进入/退出生命周期回调 |
-| `utools.setSubInput` | `uses_sub_input` + `on_query_change` | 主搜索栏复用为插件子输入框 |
-| `utools.db` (`put` / `get` / `remove` / `allDocs`) | `launcher_core::db::PluginDb` | 带 `_id`、`_rev`、`updated_at`、`_deleted` 墓碑的文档库 |
-| `utools.dbStorage` (`setItem` / `getItem` / `removeItem`) | `PluginDb::set_item` / `get_item` / `remove_item` | 强类型键值持久化，天然支持增量云同步 |
-| `utools.getPluginLocalDataPath()` | `PluginDb::local_data_dir()` | 存放录屏文件、缓存等大体积本地数据（不参与云同步） |
+| 插件清单 (`plugin.json` / `features` / `cmds`) | `PluginMeta` + `ContentMatcher` / `DynamicPluginManifest` | 支持关键词、拼音、内容智能匹配（JSON / IP / Hosts / 兜底文本） |
+| 生命周期回调 | `BuiltinPlugin::on_enter` / `on_exit` | 插件进入与退出生命周期钩子 |
+| 顶部子输入框 | `uses_sub_input` + `on_query_change` | 主搜索栏复用为插件内嵌子输入框 |
+| 文档数据库 (`put` / `get` / `remove` / `all_docs`) | `launcher_core::db::PluginDb` | 带 `_id`、`_rev`、`updated_at`、`_deleted` 墓碑的文档库 |
+| 键值持久化 (`set_item` / `get_item` / `remove_item`) | `PluginDb::set_item` / `get_item` / `remove_item` | 强类型键值持久化，天然支持增量云同步 |
+| 插件本地目录 | `PluginDb::local_data_dir()` | 存放录屏文件、缓存等大体积本地数据（不参与云同步） |
 | 窗口分离 (`Ctrl+D`) | `DetachedPluginWindow` | 一键分离为独立悬浮窗口并自动隐藏主搜索框 |
 
 ---
@@ -25,7 +25,7 @@ RTools 的插件体系在设计上全面参考了 [uTools 开发者文档](https
 - **可云同步文档库**：`%LOCALAPPDATA%\RTools\db\<namespace>.json`
 - **非同步大文件目录**：`%LOCALAPPDATA%\RTools\local_data\<namespace>\`
 
-### 文档格式（CouchDB / uTools 风格）
+### 文档格式（版本化 CouchDB 风格）
 
 ```json
 {

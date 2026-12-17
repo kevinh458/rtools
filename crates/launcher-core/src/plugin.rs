@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use crate::db::PluginDb;
 use crate::win_util::CREATE_NO_WINDOW;
 
-/// Content matcher rule aligned with uTools `features[].cmds` (`regex` / `over`).
+/// Content matcher rule declared by plugin manifests (`regex` / `over`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentMatcher {
     /// Matches JSON object/array payloads (`{...}` or `[...]`) or escaped JSON strings.
@@ -20,7 +20,7 @@ pub enum ContentMatcher {
     HostsRule,
     /// Matches local ebook file paths (`.txt`, `.epub`, `.mobi`, `.azw`, `.prc`).
     EbookFile,
-    /// Matches any non-empty text as a lower-priority fallback (uTools `over` cmd).
+    /// Matches any non-empty text as a lower-priority fallback command.
     OverFallback,
 }
 
@@ -143,7 +143,7 @@ impl ContentMatcher {
     }
 }
 
-/// A declarative feature entry mirroring uTools `plugin.json -> features[]`.
+/// A declarative feature entry declared in `plugin.json -> features[]`.
 #[derive(Debug, Clone)]
 pub struct PluginFeature {
     pub code: &'static str,
@@ -152,7 +152,7 @@ pub struct PluginFeature {
     pub matchers: &'static [ContentMatcher],
 }
 
-/// Action payload passed into `on_enter` (mirroring uTools `onPluginEnter({ code, type, payload })`).
+/// Action payload passed into `on_enter` (`{ code, match_type, payload }`).
 #[derive(Debug, Clone, Default)]
 pub struct EnterAction {
     pub code: String,
@@ -188,7 +188,7 @@ pub struct PluginHostActions {
 }
 
 /// Context passed into plugin UI rendering and lifecycle callbacks.
-/// Provides uTools-style host capabilities (`db`, `toast`, `hide_window`, `set_sub_query`, etc.).
+/// Provides host capabilities (`db`, `toast`, `hide_window`, `set_sub_query`, etc.).
 pub struct PluginCtx {
     pub waker: Option<Waker>,
     pub dark_mode: bool,
@@ -236,7 +236,7 @@ impl PluginCtx {
 }
 
 /// Trait implemented by all built-in Rust + CPUI plugins.
-/// Follows the uTools plugin lifecycle (`onPluginEnter` / `onPluginOut` / `subInput` / `db`).
+/// Follows the RTools plugin lifecycle (`on_enter` / `on_exit` / `sub_input` / `db`).
 pub trait BuiltinPlugin {
     fn meta(&self) -> PluginMeta;
 
@@ -268,7 +268,7 @@ pub trait BuiltinPlugin {
 }
 
 // ---------------------------------------------------------------------------
-// Dynamic External Rust Plugin Protocol (uTools-inspired plugin.json + JSON-RPC)
+// Dynamic External Rust Plugin Protocol (`plugin.json` + JSON-RPC)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -371,7 +371,7 @@ impl DynamicPluginManifest {
             .collect()
     }
 
-    /// Collects all searchable keywords from both top-level `keywords` and uTools-style `features[].cmds`.
+    /// Collects all searchable keywords from both top-level `keywords` and `features[].cmds`.
     pub fn all_keywords(&self) -> Vec<String> {
         let mut out = self.keywords.clone();
         for f in &self.features {

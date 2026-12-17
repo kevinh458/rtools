@@ -606,6 +606,9 @@ fn apply_style<'u, 'a>(
             "full" => c.rounded_full(),
             _ => c,
         };
+        if matches!(r, "md" | "lg") && matches!(style.bg.as_deref(), Some("surface")) {
+            c = c.border(1.0, t.border);
+        }
     }
     c
 }

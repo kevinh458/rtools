@@ -1,6 +1,6 @@
 # RTools —— 纯 Rust + CPUI 轻量极速桌面启动器
 
-基于 [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui)（纯 CPU 渲染、0 显存占用）打造的 Windows 桌面效率启动器，无需 Electron / WebView，参考 [uTools 开发者文档](https://www.u-tools.cn/docs/) 构建统一插件体系与面向云同步的数据存储层。
+基于 [DEEIX-AI/cpui](https://github.com/DEEIX-AI/cpui)（纯 CPU 渲染、0 显存占用）打造的 Windows 桌面效率启动器，无需 Electron / WebView，内置统一插件体系与面向云同步的数据存储层。
 
 ## 核心亮点
 
@@ -11,13 +11,13 @@
   - 全链路异步图标提取 + 脏标记 `NavGrid` 搜索缓存 + 后台线程刷新进程/Hosts 提权，零 UI 线程卡顿，彻底消除悬停双背景色闪烁。
 - **智能统一推荐引擎**：
   - 将内置插件、外部动态插件、本地/系统/UWP 应用纳入统一综合评分排序（输入 `json` 首推 **JSON 编辑器**，彻底杜绝无关联长拼音误匹配）。
-  - 支持 uTools 风格内容智能识别（`ContentMatcher`）：直接粘贴 JSON 文本自动推荐 JSON 编辑器并载入；输入 IP/端口自动推荐远程桌面；输入 `127.0.0.1 domain` 自动推荐 Hosts 切换。
+  - 支持内容智能识别（`ContentMatcher`）：直接粘贴 JSON 文本自动推荐 JSON 编辑器并载入；输入 IP/端口自动推荐远程桌面；输入 `127.0.0.1 domain` 自动推荐 Hosts 切换。
   - 按使用频率 + 最近使用（MRU）自动加权排序。
-- **仿 uTools 完整个人中心与设置页**：
-  - 点击右上角 RTools 头像（或 `Ctrl+,`）进入完整双栏设置页：常规设置（全局快捷键热切换、注册表开机自启、失焦自动隐藏、呼出屏幕位置、自动清空搜索框）、外观与流畅度（深浅/跟随系统、6 套强调色、呼出过渡、网格列数）、应用与自定义目录索引、插件启停管理、数据存储与云同步。
-- **uTools 规范插件体系与云同步就绪数据库（`PluginDb`）**：
+- **完整个人中心与偏好设置**：
+  - 点击右上角 RTools 图标（或 `Ctrl+,`）进入完整双栏设置页：常规设置（全局快捷键热切换、注册表开机自启、失焦自动隐藏、呼出屏幕位置、自动清空搜索框）、外观与流畅度（深浅/跟随系统、6 套强调色、呼出过渡、网格列数）、应用与自定义目录索引、插件启停管理、数据存储与云同步。
+- **统一插件体系与云同步就绪数据库（`PluginDb`）**：
   - 详见 [插件开发与数据存储规范](docs/PLUGIN_DEV.md)。
-  - 全部插件与设置统一使用带 `_id` / `_rev` / `updated_at` / `_deleted` 墓碑的 `PluginDb`（对齐 `utools.db` 与 `utools.dbStorage`），内置本地全量 JSON 备份导入合并与 WebDAV / 自定义 HTTP 双向同步能力。
+  - 全部插件与设置统一使用带 `_id` / `_rev` / `updated_at` / `_deleted` 墓碑的 `PluginDb` 文档与键值接口，内置本地全量 JSON 备份导入合并与 WebDAV / 自定义 HTTP 双向同步能力。
 
 ## 已内置插件
 

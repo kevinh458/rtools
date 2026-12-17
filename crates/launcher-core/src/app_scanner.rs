@@ -68,6 +68,65 @@ impl AppEntry {
             LaunchTarget::Uri(uri) => win_util::shell_open(uri),
         }
     }
+
+    pub fn launch_as_admin(&self) -> Result<(), String> {
+        match &self.target {
+            LaunchTarget::ShellPath(p) => {
+                let target = win_util::resolve_shortcut_target(p);
+                win_util::shell_open_as_admin(&target, &[])
+            }
+            LaunchTarget::Command { exe, args } => {
+                let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                win_util::shell_open_as_admin(exe, &refs)
+            }
+            LaunchTarget::UwpAppId(_) | LaunchTarget::Uri(_) => {
+                Err("此类型系统应用不支持以管理员身份单独启动".to_string())
+            }
+        }
+    }
+
+    pub fn supports_admin_launch(&self) -> bool {
+        matches!(
+            self.target,
+            LaunchTarget::ShellPath(_) | LaunchTarget::Command { .. }
+        )
+    }
+
+    pub fn reveal_location(&self) -> Result<(), String> {
+        match &self.target {
+            LaunchTarget::ShellPath(p) => {
+                let resolved = win_util::resolve_shortcut_target(p);
+                if Path::new(&resolved).exists() {
+                    win_util::reveal_in_explorer(&resolved)
+                } else {
+                    win_util::reveal_in_explorer(p)
+                }
+            }
+            LaunchTarget::Command { exe, .. } => {
+                if Path::new(exe).exists() {
+                    win_util::reveal_in_explorer(exe)
+                } else {
+                    // Try resolving system executables in System32
+                    let sys32 = PathBuf::from(r"C:\Windows\System32").join(exe);
+                    if sys32.exists() {
+                        win_util::reveal_in_explorer(&sys32.to_string_lossy())
+                    } else {
+                        Err(format!("无法定位 {exe} 的文件位置"))
+                    }
+                }
+            }
+            LaunchTarget::UwpAppId(_) | LaunchTarget::Uri(_) => {
+                Err("系统内置 UWP / URI 项无独立本地文件路径".to_string())
+            }
+        }
+    }
+
+    pub fn supports_reveal_location(&self) -> bool {
+        matches!(
+            self.target,
+            LaunchTarget::ShellPath(_) | LaunchTarget::Command { .. }
+        )
+    }
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -314,6 +373,12 @@ impl AppIndex {
         self.usage.count_of(id)
     }
 
+    /// Looks up an indexed application by its exact `AppEntry::id`.
+    pub fn get_by_id(&self, id: &str) -> Option<AppEntry> {
+        let guard = self.entries.lock().ok()?;
+        guard.iter().find(|e| e.id == id).cloned()
+    }
+
     /// Searches indexed applications by Chinese name, Pinyin full/initials, English name, or aliases.
     pub fn search(&self, query: &str, limit: usize) -> Vec<(AppEntry, i32)> {
         let guard = match self.entries.lock() {
@@ -484,12 +549,10 @@ fn scan_shortcuts_recursive(
             continue;
         };
         let lower_stem = stem.to_lowercase();
-        if lower_stem.contains("uninstall")
-            || lower_stem.contains("卸载")
-            || lower_stem.contains("readme")
-            || lower_stem.contains("help")
-            || lower_stem.contains("manual")
-        {
+        if is_ignored_shortcut_name(&lower_stem) {
+            continue;
+        }
+        if ext == "lnk" && is_web_or_doc_lnk(&path) {
             continue;
         }
         if seen.contains(&lower_stem) {
@@ -571,7 +634,7 @@ fn scan_uwp_start_apps() -> Vec<AppEntry> {
             continue;
         }
         let lower = name.to_lowercase();
-        if lower.contains("uninstall") || lower.contains("卸载") {
+        if is_ignored_shortcut_name(&lower) || is_ignored_app_id(&app_id) {
             continue;
         }
         // Only add clean semantic aliases — do NOT dump raw GUID/AppID into search tokens
@@ -684,4 +747,147 @@ fn builtin_system_apps() -> Vec<AppEntry> {
             }
         })
         .collect()
+}
+
+/// Filters out Start Menu noise such as documentation links, websites, uninstallers, release notes, and help docs.
+fn is_ignored_shortcut_name(lower_name: &str) -> bool {
+    let trimmed = lower_name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    const IGNORED_SUBSTRINGS: &[&str] = &[
+        "uninstall",
+        "卸载",
+        "readme",
+        "read me",
+        "help",
+        "帮助",
+        "manual",
+        "手册",
+        "说明书",
+        "documentation",
+        "document",
+        "文档",
+        "release notes",
+        "changelog",
+        "change log",
+        "更新日志",
+        "website",
+        "web site",
+        "homepage",
+        "home page",
+        "官网",
+        "官方网站",
+        "访问网站",
+        "online ",
+        "license",
+        "许可证",
+        "eula",
+        "faq",
+        "support",
+        "feedback",
+        "bug report",
+        "donate",
+        "教程",
+        "api doc",
+        "reference guide",
+        "user guide",
+    ];
+    IGNORED_SUBSTRINGS.iter().any(|kw| trimmed.contains(kw))
+}
+
+/// Filters out StartApps entries whose `AppID` actually points to a web URL or non-app document/shortcut.
+fn is_ignored_app_id(app_id: &str) -> bool {
+    let lower = app_id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.contains("://")
+        || lower.ends_with(".url")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+        || lower.ends_with(".chm")
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".md")
+        || lower.ends_with(".rtf")
+        || lower.ends_with(".doc")
+        || lower.ends_with(".docx")
+    {
+        return true;
+    }
+    false
+}
+
+/// Fast zero-subprocess heuristic on `.lnk` binary bytes: rejects shortcuts that point to web URLs
+/// or documentation files (`.html`, `.chm`, `.pdf`, `.url`, `http://`, `https://`) rather than executables.
+fn is_web_or_doc_lnk(path: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    // Cap scan to 16 KB (typical `.lnk` files are 1-4 KB)
+    let slice = &bytes[..bytes.len().min(16 * 1024)];
+    // Build lowercase ASCII view AND UTF-16LE ASCII projection so we catch both ANSI and Unicode strings in `.lnk`
+    let ascii: String = slice
+        .iter()
+        .map(|&b| if b.is_ascii() { (b as char).to_ascii_lowercase() } else { ' ' })
+        .collect();
+    let utf16_ascii: String = slice
+        .chunks_exact(2)
+        .map(|c| {
+            if c[1] == 0 && c[0].is_ascii() {
+                (c[0] as char).to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+
+    let has_url = |s: &str| {
+        s.contains("http://")
+            || s.contains("https://")
+            || s.contains(".html")
+            || s.contains(".htm")
+            || s.contains(".chm")
+            || s.contains(".url")
+    };
+    let has_exe = |s: &str| s.contains(".exe");
+
+    // If it explicitly references a web URL / help doc AND either has no `.exe` or launches a browser with a URL
+    let url_in_lnk = has_url(&ascii) || has_url(&utf16_ascii);
+    if !url_in_lnk {
+        return false;
+    }
+    let exe_in_lnk = has_exe(&ascii) || has_exe(&utf16_ascii);
+    if !exe_in_lnk {
+        return true;
+    }
+    // Even if a browser exe is referenced, shortcuts carrying an http(s) URL argument are web links, not apps
+    ascii.contains("http://")
+        || ascii.contains("https://")
+        || utf16_ascii.contains("http://")
+        || utf16_ascii.contains("https://")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_documentation_and_url_entries() {
+        assert!(is_ignored_shortcut_name("documentation"));
+        assert!(is_ignored_shortcut_name("python 3.12 documentation"));
+        assert!(is_ignored_shortcut_name("visit website"));
+        assert!(is_ignored_shortcut_name("release notes"));
+        assert!(is_ignored_shortcut_name("uninstall rtools"));
+        assert!(!is_ignored_shortcut_name("visual studio code"));
+        assert!(!is_ignored_shortcut_name("微信"));
+
+        assert!(is_ignored_app_id("https://docs.python.org/3/"));
+        assert!(is_ignored_app_id(r"C:\ProgramData\Microsoft\Windows\Start Menu\Documentation.url"));
+        assert!(is_ignored_app_id(r"C:\Tools\manual.chm"));
+        assert!(!is_ignored_app_id("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+    }
 }

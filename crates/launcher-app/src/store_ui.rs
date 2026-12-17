@@ -1,8 +1,10 @@
-use cpui::{Bitmap, Color, CursorIcon, IconName, Ui};
+use cpui::{Align, Bitmap, Color, CursorIcon, IconName, Ui};
 use launcher_core::icon_util;
 use launcher_core::plugin::{ContentMatcher, InstalledDynamicPlugin};
 use launcher_core::settings::AppSettings;
-use launcher_core::store::{self, RemotePluginEntry, RemoteRegistry, StoreSettings};
+use launcher_core::store::{
+    self, DownloadProgress, RemotePluginEntry, RemoteRegistry, StoreSettings,
+};
 use launcher_core::win_util;
 use std::collections::HashMap;
 
@@ -35,7 +37,9 @@ pub struct StoreUiState {
     pub detail_tab: DetailTab,
     pub show_plugin_gear_menu: bool,
     pub show_source_config: bool,
-    pub show_left_more: bool,
+    pub selected_source_filter: Option<String>,
+    pub new_source_name: String,
+    pub new_source_url: String,
     pub featured_offset: usize,
 }
 
@@ -53,7 +57,9 @@ impl StoreUiState {
             detail_tab: DetailTab::Features,
             show_plugin_gear_menu: false,
             show_source_config: false,
-            show_left_more: false,
+            selected_source_filter: None,
+            new_source_name: String::new(),
+            new_source_url: String::new(),
             featured_offset: 0,
         }
     }
@@ -75,6 +81,7 @@ impl StoreUiState {
         store_settings: &mut StoreSettings,
         store_loading: bool,
         store_status: &str,
+        store_progress: Option<&DownloadProgress>,
     ) -> StoreUiActions {
         let mut act = StoreUiActions::default();
         let t = ui.theme();
@@ -127,15 +134,20 @@ impl StoreUiState {
                         .px(12)
                         .pt(12)
                         .pb(8)
+                        .gap(6)
                         .items_center()
                         .children(|ui| {
                             ui.text(format_args!(
-                                "已安装插件应用 ({})",
+                                "已安装 ({})",
                                 dynamic_plugins.len()
                             ))
                             .text_sm()
-                            .font_medium()
+                            .font_semibold()
                             .muted();
+                            if !updatable_entries.is_empty() {
+                                ui.badge(format_args!("{} 可更", updatable_entries.len()))
+                                    .primary();
+                            }
                             ui.spacer();
                             let more_resp = ui
                                 .button("")
@@ -143,56 +155,66 @@ impl StoreUiState {
                                 .icon_only()
                                 .ghost()
                                 .small()
-                                .tooltip("插件管理与源配置")
+                                .tooltip("更多操作与插件源管理")
                                 .response();
                             if more_resp.hovered() {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
-                            if more_resp.clicked() {
-                                self.show_left_more = !self.show_left_more;
-                            }
-                        });
-
-                    if self.show_left_more {
-                        ui.column()
-                            .w_fill()
-                            .mx(8)
-                            .mb(6)
-                            .p(6)
-                            .gap(4)
-                            .rounded_md()
-                            .bg(t.background)
-                            .border(1.0, t.border)
-                            .children(|ui| {
-                                if ui.button("刷新已装插件").ghost().small().w_fill().clicked() {
-                                    act.reload_installed = true;
-                                    self.show_left_more = false;
-                                }
-                                if ui.button("打开插件目录").ghost().small().w_fill().clicked() {
-                                    let _ = win_util::shell_open(
-                                        &launcher_core::plugins_dir().to_string_lossy(),
-                                    );
-                                    self.show_left_more = false;
-                                }
-                                if ui.button("配置插件源 / 镜像").ghost().small().w_fill().clicked() {
-                                    self.show_source_config = !self.show_source_config;
-                                    self.selected_plugin_id = None;
-                                    self.show_left_more = false;
-                                }
-                                if !updatable_entries.is_empty()
-                                    && ui
-                                        .button(format!("一键更新全部 ({})", updatable_entries.len()))
-                                        .primary()
-                                        .small()
-                                        .w_fill()
+                            ui.dropdown_menu(&more_resp)
+                                .align(Align::End)
+                                .children(|ui| {
+                                    if ui
+                                        .menu_item("检查全部仓库更新")
+                                        .icon(IconName::Refresh)
                                         .clicked()
-                                    && !store_loading
-                                {
-                                    act.batch_update = updatable_entries.clone();
-                                    self.show_left_more = false;
-                                }
-                            });
-                    }
+                                        && !store_loading
+                                    {
+                                        act.fetch_registry = true;
+                                    }
+                                    if ui
+                                        .menu_item(format!(
+                                            "管理插件仓库源 ({})",
+                                            store_settings.enabled_sources().len()
+                                        ))
+                                        .icon(IconName::Settings)
+                                        .clicked()
+                                    {
+                                        self.show_source_config = !self.show_source_config;
+                                        self.selected_plugin_id = None;
+                                    }
+                                    ui.menu_separator();
+                                    if ui
+                                        .menu_item("刷新本地已装插件")
+                                        .icon(IconName::Package)
+                                        .clicked()
+                                    {
+                                        act.reload_installed = true;
+                                    }
+                                    if ui
+                                        .menu_item("打开插件安装目录")
+                                        .icon(IconName::FolderOpen)
+                                        .clicked()
+                                    {
+                                        let _ = win_util::shell_open(
+                                            &launcher_core::plugins_dir().to_string_lossy(),
+                                        );
+                                    }
+                                    if !updatable_entries.is_empty() {
+                                        ui.menu_separator();
+                                        if ui
+                                            .menu_item(format!(
+                                                "一键更新全部 ({})",
+                                                updatable_entries.len()
+                                            ))
+                                            .icon(IconName::Download)
+                                            .clicked()
+                                            && !store_loading
+                                        {
+                                            act.batch_update = updatable_entries.clone();
+                                        }
+                                    }
+                                });
+                        });
 
                     // Installed plugins vertical list (each with bespoke icon!)
                     ui.scroll().fill().children(|ui| {
@@ -350,6 +372,7 @@ impl StoreUiState {
                     &installed_map,
                     &remote_map,
                     store_loading,
+                    store_progress,
                     &mut act,
                 );
             } else {
@@ -360,6 +383,7 @@ impl StoreUiState {
                     store_settings,
                     store_loading,
                     store_status,
+                    store_progress,
                     &installable_entries,
                     &updatable_entries,
                     &mut act,
@@ -370,9 +394,6 @@ impl StoreUiState {
         act
     }
 
-    // -----------------------------------------------------------------------
-    // Market Home View (图6: Banner + 精选双列卡片 + 换一批 + 必备插件应用双列卡片)
-    // -----------------------------------------------------------------------
     #[allow(clippy::too_many_arguments)]
     fn render_market_home(
         &mut self,
@@ -382,140 +403,166 @@ impl StoreUiState {
         store_settings: &mut StoreSettings,
         store_loading: bool,
         store_status: &str,
+        store_progress: Option<&DownloadProgress>,
         installable_entries: &[RemotePluginEntry],
         updatable_entries: &[RemotePluginEntry],
         act: &mut StoreUiActions,
     ) {
         let t = ui.theme();
         let q = self.search_query.trim().to_ascii_lowercase();
+        let enabled_repo_count = store_settings.enabled_sources().len();
+        let show_source_badges = store_settings.sources.len() > 1;
 
         ui.scroll().fill().children(|ui| {
             ui.column().w_fill().p(16).gap(14).children(|ui| {
-                // Collapsible registry source config drawer
+                // Multi-Repository Source Config Drawer
                 if self.show_source_config {
-                    ui.column()
-                        .w_fill()
-                        .p(12)
-                        .gap(8)
-                        .rounded_lg()
-                        .bg(t.surface)
-                        .border(1.0, t.border)
-                        .children(|ui| {
-                            ui.row().w_fill().items_center().children(|ui| {
-                                ui.text("插件源与加速镜像设置").text_sm().font_semibold();
-                                ui.spacer();
-                                if ui.button("收起").ghost().small().clicked() {
-                                    self.show_source_config = false;
-                                }
-                            });
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.text("插件源:").text_sm().muted().w(52);
-                                ui.text_input(&mut store_settings.registry_url)
-                                    .placeholder("Cloudflare Pages / GitHub Raw / 本地路径")
-                                    .small()
-                                    .w_fill();
-                                if ui
-                                    .button(if store_loading { "拉取中…" } else { "刷新源" })
-                                    .primary()
-                                    .small()
-                                    .clicked()
-                                    && !store_loading
-                                {
-                                    act.fetch_registry = true;
-                                }
-                            });
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.text("加速前缀:").text_sm().muted().w(52);
-                                ui.text_input(&mut store_settings.mirror_prefix)
-                                    .placeholder("可选（留空直连，GitHub 超时自动镜像回退）")
-                                    .small()
-                                    .w_fill();
-                                if ui.button("保存").outline().small().clicked() {
-                                    act.save_store_settings = true;
-                                }
-                            });
-                            ui.text(store_status).text_sm().muted();
-                        });
+                    self.render_source_config_drawer(
+                        ui,
+                        store_settings,
+                        remote_registry,
+                        store_loading,
+                        store_status,
+                        act,
+                    );
                 }
 
-                // Hero Promo Banner (mirroring Screenshot 6 top light-blue/indigo banner)
+                // Active download progress banner (single or batch plugin install/update)
+                if let Some(prog) = store_progress {
+                    render_download_progress_card(ui, prog);
+                }
+
+                // Sleek Hero Promo Banner with icon-triggered secondary dropdown menu
                 if q.is_empty() {
                     let banner_bg = if t.is_dark() {
-                        Color::hex(0x1e293b)
+                        Color::hex(0x1b2436)
                     } else {
-                        Color::hex(0xeff6ff)
+                        Color::hex(0xf0f6ff)
                     };
-                    let banner_border = t.accent.alpha(0.35);
-                    ui.row()
+                    let banner_border = if t.is_dark() {
+                        t.accent.alpha(0.30)
+                    } else {
+                        t.accent.alpha(0.24)
+                    };
+                    ui.column()
                         .w_fill()
                         .px(18)
-                        .py(16)
-                        .gap(14)
+                        .py(15)
+                        .gap(6)
                         .rounded_lg()
                         .bg(banner_bg)
                         .border(1.0, banner_border)
-                        .items_center()
                         .children(|ui| {
-                            ui.column().w_fill().gap(5).children(|ui| {
-                                ui.row().gap(6).items_center().children(|ui| {
-                                    ui.badge("RTools 原生插件生态").primary();
-                                    ui.badge("纯 Rust · 空闲 0 MB");
-                                });
-                                ui.text("极速扩展你的效率工作台")
-                                    .font_semibold()
-                                    .text_color(t.foreground);
-                                ui.text("所有官方与社区插件独立进程按需启动，国内免代理直连下载与增量更新")
-                                    .text_sm()
-                                    .muted();
-                            });
+                            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                ui.badge("RTools 原生生态").primary();
+                                ui.badge("纯 Rust · 按需启动");
+                                if enabled_repo_count > 1 {
+                                    ui.badge(format_args!("{enabled_repo_count} 个插件源"));
+                                }
+                                ui.spacer();
 
-                            ui.column().gap(6).items_end().children(|ui| {
-                                if !updatable_entries.is_empty() {
-                                    if ui
-                                        .button(format!(
-                                            "更新全部 ({})",
-                                            updatable_entries.len()
-                                        ))
-                                        .primary()
-                                        .small()
-                                        .clicked()
-                                        && !store_loading
-                                    {
-                                        act.batch_update = updatable_entries.to_vec();
-                                    }
-                                } else if !installable_entries.is_empty()
+                                if !updatable_entries.is_empty()
                                     && ui
-                                        .button(format!(
-                                            "一键安装 ({})",
-                                            installable_entries.len()
-                                        ))
+                                        .button(format!("更新全部 ({})", updatable_entries.len()))
+                                        .icon(IconName::Download)
                                         .primary()
                                         .small()
                                         .clicked()
                                     && !store_loading
                                 {
-                                    act.batch_install = installable_entries.to_vec();
+                                    act.batch_update = updatable_entries.to_vec();
                                 }
-                                ui.row().gap(6).children(|ui| {
-                                    if ui
-                                        .button(if store_loading { "刷新中…" } else { "检查更新" })
-                                        .outline()
-                                        .small()
-                                        .clicked()
-                                        && !store_loading
-                                    {
-                                        act.fetch_registry = true;
-                                    }
-                                    if ui
-                                        .button("源配置")
-                                        .ghost()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        self.show_source_config = !self.show_source_config;
-                                    }
-                                });
+
+                                let menu_trigger = ui
+                                    .button("")
+                                    .icon(if store_loading {
+                                        IconName::Refresh
+                                    } else {
+                                        IconName::More
+                                    })
+                                    .icon_only()
+                                    .ghost()
+                                    .small()
+                                    .tooltip("插件市场操作与仓库源管理")
+                                    .response();
+                                if menu_trigger.hovered() {
+                                    ui.set_cursor(CursorIcon::Pointer);
+                                }
+                                ui.dropdown_menu(&menu_trigger)
+                                    .align(Align::End)
+                                    .children(|ui| {
+                                        if ui
+                                            .menu_item(if store_loading {
+                                                "正在刷新插件源…"
+                                            } else {
+                                                "检查全部仓库更新"
+                                            })
+                                            .icon(IconName::Refresh)
+                                            .clicked()
+                                            && !store_loading
+                                        {
+                                            act.fetch_registry = true;
+                                        }
+                                        if ui
+                                            .menu_item(format!(
+                                                "管理插件仓库源 ({enabled_repo_count})"
+                                            ))
+                                            .icon(IconName::Settings)
+                                            .clicked()
+                                        {
+                                            self.show_source_config = !self.show_source_config;
+                                        }
+                                        ui.menu_separator();
+                                        if !updatable_entries.is_empty()
+                                            && ui
+                                                .menu_item(format!(
+                                                    "一键更新全部 ({})",
+                                                    updatable_entries.len()
+                                                ))
+                                                .icon(IconName::Download)
+                                                .clicked()
+                                                && !store_loading
+                                        {
+                                            act.batch_update = updatable_entries.to_vec();
+                                        } else if !installable_entries.is_empty()
+                                            && ui
+                                                .menu_item(format!(
+                                                    "一键安装全部 ({})",
+                                                    installable_entries.len()
+                                                ))
+                                                .icon(IconName::Download)
+                                                .clicked()
+                                                && !store_loading
+                                        {
+                                            act.batch_install = installable_entries.to_vec();
+                                        }
+                                        if ui
+                                            .menu_item("刷新本地已装插件")
+                                            .icon(IconName::Package)
+                                            .clicked()
+                                        {
+                                            act.reload_installed = true;
+                                        }
+                                        if ui
+                                            .menu_item("打开插件安装目录")
+                                            .icon(IconName::FolderOpen)
+                                            .clicked()
+                                        {
+                                            let _ = win_util::shell_open(
+                                                &launcher_core::plugins_dir().to_string_lossy(),
+                                            );
+                                        }
+                                    });
                             });
+
+                            ui.text("极速扩展你的效率工作台")
+                                .font_semibold()
+                                .text_color(t.foreground);
+                            ui.text(
+                                "支持官方与自定义多仓库聚合管理，独立进程按需启动，国内免代理直连下载与校验更新",
+                            )
+                            .text_sm()
+                            .muted();
                         });
                 }
 
@@ -527,7 +574,11 @@ impl StoreUiState {
                         .items_center()
                         .rounded_lg()
                         .bg(t.surface)
+                        .border(1.0, t.border)
                         .children(|ui| {
+                            if store_loading {
+                                ui.spinner();
+                            }
                             ui.text(if store_loading {
                                 "正在拉取远程插件应用市场…"
                             } else {
@@ -549,11 +600,52 @@ impl StoreUiState {
                     return;
                 };
 
-                // Filter plugins by top search bar
+                // Multi-repo filter bar (shown whenever >= 2 repositories are active)
+                if reg.source_statuses.len() > 1 {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        let all_active = self.selected_source_filter.is_none();
+                        let all_btn = ui
+                            .button(format!("全部仓库 ({})", reg.plugins.len()))
+                            .small();
+                        let all_resp = if all_active {
+                            all_btn.primary().response()
+                        } else {
+                            all_btn.ghost().response()
+                        };
+                        if all_resp.clicked() {
+                            self.selected_source_filter = None;
+                        }
+                        for st in &reg.source_statuses {
+                            let is_active =
+                                self.selected_source_filter.as_deref() == Some(st.source_id.as_str());
+                            let label = if st.error.is_some() {
+                                format!("{} (异常)", st.source_name)
+                            } else {
+                                format!("{} ({})", st.source_name, st.plugin_count)
+                            };
+                            let b = ui.button(label).small();
+                            let r = if is_active {
+                                b.primary().response()
+                            } else {
+                                b.ghost().response()
+                            };
+                            if r.clicked() {
+                                self.selected_source_filter = Some(st.source_id.clone());
+                            }
+                        }
+                    });
+                }
+
+                // Filter plugins by selected repository + top search bar
                 let filtered: Vec<&RemotePluginEntry> = reg
                     .plugins
                     .iter()
                     .filter(|e| {
+                        if let Some(ref sid) = self.selected_source_filter
+                            && &e.source_id != sid
+                        {
+                            return false;
+                        }
                         if q.is_empty() {
                             return true;
                         }
@@ -561,6 +653,7 @@ impl StoreUiState {
                             || e.id.to_lowercase().contains(&q)
                             || e.description.to_lowercase().contains(&q)
                             || e.badge.to_lowercase().contains(&q)
+                            || e.source_name.to_lowercase().contains(&q)
                             || e.keywords.iter().any(|k| k.to_lowercase().contains(&q))
                     })
                     .collect();
@@ -573,9 +666,12 @@ impl StoreUiState {
                         .items_center()
                         .rounded_lg()
                         .bg(t.surface)
+                        .border(1.0, t.border)
                         .children(|ui| {
                             ui.text("没有找到匹配的插件应用").font_semibold();
-                            ui.text("试试更换搜索关键词，或刷新插件源").text_sm().muted();
+                            ui.text("试试更换搜索关键词、切换仓库筛选或刷新插件源")
+                                .text_sm()
+                                .muted();
                         });
                     return;
                 }
@@ -588,10 +684,11 @@ impl StoreUiState {
                         &filtered,
                         installed_map,
                         store_loading,
+                        show_source_badges,
                         act,
                     );
                 } else {
-                    // Section 1: 精选 (with 换一批, 2-column grid, up to 6 items like Screenshot 6)
+                    // Section 1: 精选 (with 换一批, 2-column grid, up to 6 items)
                     ui.row().w_fill().items_center().children(|ui| {
                         ui.text("精选").font_semibold();
                         ui.spacer();
@@ -616,12 +713,13 @@ impl StoreUiState {
                         &featured_slice,
                         installed_map,
                         store_loading,
+                        show_source_badges,
                         act,
                     );
 
                     // Section 2: 必备插件应用 (All available plugins in 2-column grid)
                     ui.row().w_fill().items_center().children(|ui| {
-                        ui.text(format_args!("必备插件应用 ({})", filtered.len()))
+                        ui.text(format_args!("全部插件应用 ({})", filtered.len()))
                             .font_semibold();
                         ui.spacer();
                         ui.text(store_status).text_sm().muted().truncate();
@@ -631,6 +729,7 @@ impl StoreUiState {
                         &filtered,
                         installed_map,
                         store_loading,
+                        show_source_badges,
                         act,
                     );
                 }
@@ -638,13 +737,195 @@ impl StoreUiState {
         });
     }
 
-    /// Renders a 2-column card grid inside a sleek dark rounded container (strictly echoing Screenshot 6).
+    fn render_source_config_drawer(
+        &mut self,
+        ui: &mut Ui<'_>,
+        store_settings: &mut StoreSettings,
+        remote_registry: Option<&RemoteRegistry>,
+        store_loading: bool,
+        store_status: &str,
+        act: &mut StoreUiActions,
+    ) {
+        let t = ui.theme();
+        let status_map: HashMap<&str, &store::RepoFetchStatus> = remote_registry
+            .map(|r| {
+                r.source_statuses
+                    .iter()
+                    .map(|s| (s.source_id.as_str(), s))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        ui.column()
+            .w_fill()
+            .p(14)
+            .gap(10)
+            .rounded_lg()
+            .bg(t.surface)
+            .border(1.0, t.border)
+            .children(|ui| {
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.text("插件仓库源管理").font_semibold();
+                    ui.badge(format_args!(
+                        "{} / {} 已启用",
+                        store_settings.enabled_sources().len(),
+                        store_settings.sources.len()
+                    ));
+                    ui.spacer();
+                    if ui
+                        .button(if store_loading { "拉取中…" } else { "全部刷新" })
+                        .icon(IconName::Refresh)
+                        .primary()
+                        .small()
+                        .clicked()
+                        && !store_loading
+                    {
+                        act.save_store_settings = true;
+                        act.fetch_registry = true;
+                    }
+                    if ui.button("收起").ghost().small().clicked() {
+                        self.show_source_config = false;
+                    }
+                });
+
+                // Existing sources list
+                let mut remove_id: Option<String> = None;
+                let mut toggled_any = false;
+                ui.column().w_fill().gap(6).children(|ui| {
+                    for src in &mut store_settings.sources {
+                        let prev_en = src.enabled;
+                        let st = status_map.get(src.id.as_str()).copied();
+                        ui.row()
+                            .w_fill()
+                            .px(10)
+                            .py(8)
+                            .gap(8)
+                            .rounded_md()
+                            .bg(t.background)
+                            .border(1.0, t.border)
+                            .items_center()
+                            .children(|ui| {
+                                ui.switch(&mut src.enabled, "");
+                                ui.column().w_fill().gap(2).children(|ui| {
+                                    ui.row().gap(6).items_center().children(|ui| {
+                                        ui.text(&src.name).text_sm().font_medium();
+                                        if src.builtin {
+                                            ui.badge("官方").primary();
+                                        } else {
+                                            ui.badge("自定义");
+                                        }
+                                        if let Some(s) = st {
+                                            if let Some(ref err) = s.error {
+                                                ui.text("拉取失败")
+                                                    .text_sm()
+                                                    .text_color(t.danger)
+                                                    .tooltip(err);
+                                            } else {
+                                                ui.text(format_args!("{} 个插件", s.plugin_count))
+                                                    .text_sm()
+                                                    .muted();
+                                            }
+                                        }
+                                    });
+                                    ui.text(&src.url).text_sm().muted().truncate();
+                                });
+                                if !src.builtin {
+                                    let del = ui
+                                        .button("")
+                                        .icon(IconName::Trash)
+                                        .icon_only()
+                                        .ghost()
+                                        .small()
+                                        .tooltip("移除此自定义仓库")
+                                        .response();
+                                    if del.hovered() {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if del.clicked() {
+                                        remove_id = Some(src.id.clone());
+                                    }
+                                }
+                            });
+                        if src.enabled != prev_en {
+                            toggled_any = true;
+                        }
+                    }
+                });
+
+                if let Some(rid) = remove_id {
+                    if self.selected_source_filter.as_deref() == Some(rid.as_str()) {
+                        self.selected_source_filter = None;
+                    }
+                    store_settings.remove_source(&rid);
+                    act.save_store_settings = true;
+                    act.fetch_registry = true;
+                    act.toast = Some("已移除自定义插件仓库".to_string());
+                } else if toggled_any {
+                    act.save_store_settings = true;
+                    act.fetch_registry = true;
+                }
+
+                ui.separator();
+
+                // Add new custom repository row
+                ui.text("添加自定义插件仓库").text_sm().font_medium();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text_input(&mut self.new_source_name)
+                        .placeholder("仓库名称（如 团队内部源）")
+                        .small()
+                        .w(150);
+                    ui.text_input(&mut self.new_source_url)
+                        .placeholder("registry.json 地址（HTTPS / GitHub Raw / 本地路径）")
+                        .small()
+                        .w_fill();
+                    if ui
+                        .button("添加仓库")
+                        .icon(IconName::Plus)
+                        .primary()
+                        .small()
+                        .clicked()
+                    {
+                        match store_settings
+                            .add_custom_source(&self.new_source_name, &self.new_source_url)
+                        {
+                            Ok(()) => {
+                                self.new_source_name.clear();
+                                self.new_source_url.clear();
+                                act.save_store_settings = true;
+                                act.fetch_registry = true;
+                                act.toast = Some("已添加自定义插件仓库并开始拉取".to_string());
+                            }
+                            Err(e) => {
+                                act.toast = Some(e);
+                            }
+                        }
+                    }
+                });
+
+                // Optional mirror prefix
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text("加速前缀:").text_sm().muted().w(58);
+                    ui.text_input(&mut store_settings.mirror_prefix)
+                        .placeholder("可选（留空直连，GitHub 超时自动镜像回退）")
+                        .small()
+                        .w_fill();
+                    if ui.button("保存").outline().small().clicked() {
+                        act.save_store_settings = true;
+                    }
+                });
+
+                ui.text(store_status).text_sm().muted().truncate();
+            });
+    }
+
+    /// Renders a 2-column card grid inside a clean rounded container.
     fn render_plugin_card_grid(
         &mut self,
         ui: &mut Ui<'_>,
         entries: &[&RemotePluginEntry],
         installed_map: &HashMap<String, (usize, &InstalledDynamicPlugin)>,
         store_loading: bool,
+        show_source_badges: bool,
         act: &mut StoreUiActions,
     ) {
         let t = ui.theme();
@@ -654,6 +935,7 @@ impl StoreUiState {
             .gap(8)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 for pair in entries.chunks(2) {
                     ui.row().w_fill().gap(10).children(|ui| {
@@ -689,6 +971,9 @@ impl StoreUiState {
                                                 .truncate();
                                             if has_update {
                                                 ui.badge("新版").primary();
+                                            }
+                                            if show_source_badges && !entry.source_name.is_empty() {
+                                                ui.badge(&entry.source_name);
                                             }
                                         });
                                         ui.text(&entry.description)
@@ -779,6 +1064,7 @@ impl StoreUiState {
         installed_map: &HashMap<String, (usize, &InstalledDynamicPlugin)>,
         remote_map: &HashMap<String, &RemotePluginEntry>,
         store_loading: bool,
+        store_progress: Option<&DownloadProgress>,
         act: &mut StoreUiActions,
     ) {
         let t = ui.theme();
@@ -968,6 +1254,9 @@ impl StoreUiState {
                 }
 
                 // Plugin Header Card (Icon + Name + Version + Description + Open/Install Button)
+                if let Some(prog) = store_progress {
+                    render_download_progress_card(ui, prog);
+                }
                 ui.row().w_fill().gap(14).items_center().children(|ui| {
                     ui.image(&bmp).size(56, 56);
                     ui.column().w_fill().gap(4).children(|ui| {
@@ -976,6 +1265,11 @@ impl StoreUiState {
                             ui.text(format_args!("v{version}")).text_sm().muted();
                             if !author.is_empty() {
                                 ui.text(format_args!("· {author}")).text_sm().muted();
+                            }
+                            if let Some(re) = remote
+                                && !re.source_name.is_empty()
+                            {
+                                ui.badge(&re.source_name);
                             }
                         });
                         ui.text(&description).text_sm().muted();
@@ -1154,6 +1448,56 @@ impl StoreUiState {
                 }
             });
         });
+    }
+}
+
+fn render_download_progress_card(ui: &mut Ui<'_>, prog: &DownloadProgress) {
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .px(14)
+        .py(11)
+        .gap(6)
+        .rounded_lg()
+        .bg(t.surface)
+        .border(1.0, t.accent.alpha(0.4))
+        .children(|ui| {
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.icon(IconName::Download).size(14).text_color(t.accent);
+                ui.text(&prog.label).text_sm().font_medium().w_fill().truncate();
+                if prog.step_total > 1 {
+                    ui.badge(format_args!("{}/{}", prog.step_index, prog.step_total));
+                }
+                if let Some(pct) = prog.percent_u8() {
+                    ui.text(format_args!("{pct}%"))
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(t.accent);
+                }
+            });
+            ui.progress(prog.fraction()).w_fill();
+            ui.row().w_fill().items_center().children(|ui| {
+                let bytes_txt = if let Some(total) = prog.total {
+                    format!(
+                        "{} / {}",
+                        format_bytes_store(prog.downloaded),
+                        format_bytes_store(total)
+                    )
+                } else {
+                    format!("已下载 {}", format_bytes_store(prog.downloaded))
+                };
+                ui.text(bytes_txt).text_sm().muted();
+            });
+        });
+}
+
+fn format_bytes_store(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
     }
 }
 

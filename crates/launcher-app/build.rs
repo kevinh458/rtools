@@ -19,9 +19,9 @@ fn main() {
     }
 }
 
-/// Writes a valid multi-size Windows `.ico` file (16, 32, 48, 64) using uncompressed 32-bit BMP DIB entries.
+/// Writes a valid multi-size Windows `.ico` file (16, 24, 32, 48, 64, 128, 256) using uncompressed 32-bit BMP DIB entries.
 fn write_rtools_ico(path: &PathBuf) -> std::io::Result<()> {
-    let sizes: &[u32] = &[16, 32, 48, 64];
+    let sizes: &[u32] = &[16, 24, 32, 48, 64, 128, 256];
     let images: Vec<(u32, Vec<u8>)> = sizes
         .iter()
         .map(|&sz| (sz, make_bmp_dib_entry(sz)))
@@ -89,6 +89,7 @@ fn make_bmp_dib_entry(size: u32) -> Vec<u8> {
 fn render_rtools_rgba(size: u32) -> Vec<u8> {
     let s = size as f32;
     let mut out = vec![0u8; (size * size * 4) as usize];
+    let aa_eps = 0.75 / s.max(16.0);
 
     for y in 0..size {
         for x in 0..size {
@@ -97,75 +98,136 @@ fn render_rtools_rgba(size: u32) -> Vec<u8> {
             let mut b_acc = 0.0f32;
             let mut a_acc = 0.0f32;
 
-            for sy in 0..2 {
-                for sx in 0..2 {
-                    let nx = (x as f32 + (sx as f32 + 0.5) * 0.5) / s;
-                    let ny = (y as f32 + (sy as f32 + 0.5) * 0.5) / s;
-
-                    let in_stem = in_rounded_rect(nx, ny, 0.12, 0.07, 0.22, 0.86, 0.06);
-                    let in_top_bar = in_rounded_rect(nx, ny, 0.12, 0.07, 0.48, 0.19, 0.06);
-                    let in_mid_bar = in_rounded_rect(nx, ny, 0.12, 0.43, 0.46, 0.17, 0.05);
-                    let bdx = nx - 0.55;
-                    let bdy = ny - 0.335;
-                    let bdist = (bdx * bdx + bdy * bdy).sqrt();
-                    let in_bowl = nx >= 0.52 && (0.095..=0.265).contains(&bdist);
-                    let leg_cx = 0.48 + (ny - 0.52) * 0.90;
-                    let in_leg = (0.52..=0.93).contains(&ny) && (nx - leg_cx).abs() <= 0.115;
-                    let accent_cx = 0.80 - (ny - 0.09) * 0.35;
-                    let in_accent = (0.07..=0.21).contains(&ny) && (nx - accent_cx).abs() <= 0.065;
-
-                    let px_col = if in_leg && ny > 0.57 {
-                        let t = ((ny - 0.57) / 0.36).clamp(0.0, 1.0);
-                        Some((14.0 + 42.0 * t, 165.0 + 55.0 * t, 233.0 + 20.0 * t))
-                    } else if in_stem || in_top_bar || in_mid_bar || in_bowl || in_leg {
-                        let t = ny.clamp(0.0, 1.0);
-                        Some((59.0 - 22.0 * t, 130.0 - 31.0 * t, 246.0 - 11.0 * t))
-                    } else if in_accent {
-                        Some((56.0, 189.0, 248.0))
-                    } else {
-                        None
-                    };
-
-                    if let Some((r, g, b)) = px_col {
-                        r_acc += r;
-                        g_acc += g;
-                        b_acc += b;
-                        a_acc += 255.0;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let nx = (x as f32 + (sx as f32 + 0.5) * 0.25) / s;
+                    let ny = (y as f32 + (sy as f32 + 0.5) * 0.25) / s;
+                    let (cr, cg, cb, ca) = shade_rtools_mark(nx, ny, aa_eps);
+                    if ca > 0.0 {
+                        r_acc += cr * ca;
+                        g_acc += cg * ca;
+                        b_acc += cb * ca;
+                        a_acc += ca;
                     }
                 }
             }
 
             let idx = ((y * size + x) * 4) as usize;
-            if a_acc > 0.0 {
-                let cov = a_acc / 4.0;
-                let samples = a_acc / 255.0;
-                out[idx] = (r_acc / samples).round().clamp(0.0, 255.0) as u8;
-                out[idx + 1] = (g_acc / samples).round().clamp(0.0, 255.0) as u8;
-                out[idx + 2] = (b_acc / samples).round().clamp(0.0, 255.0) as u8;
-                out[idx + 3] = cov.round().clamp(0.0, 255.0) as u8;
+            if a_acc > 0.001 {
+                out[idx] = (r_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                out[idx + 1] = (g_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                out[idx + 2] = (b_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                out[idx + 3] = ((a_acc / 16.0) * 255.0).round().clamp(0.0, 255.0) as u8;
             }
         }
     }
     out
 }
 
-fn in_rounded_rect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
-    if px < x || px > x + w || py < y || py > y + h {
-        return false;
+#[inline]
+fn sd_rbox_asym(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r_left: f32, r_right: f32) -> f32 {
+    let r = if px >= cx { r_right } else { r_left };
+    let qx = (px - cx).abs() - hx + r;
+    let qy = (py - cy).abs() - hy + r;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+fn sd_kick_leg(px: f32, py: f32) -> f32 {
+    let slope = 0.78;
+    let cx = 0.455 + (py - 0.50) * slope;
+    let norm = (1.0 + slope * slope).sqrt();
+    let d_side = ((px - cx).abs() / norm) - 0.102;
+    let d_top = 0.495 - py;
+    let d_bot = py - 0.935;
+    let d_vert = d_top.max(d_bot);
+    let r = 0.038;
+    let ox = d_side + r;
+    let oy = d_vert + r;
+    ox.max(0.0).hypot(oy.max(0.0)) + ox.max(oy).min(0.0) - r
+}
+
+#[inline]
+fn smoothstep_edge(dist: f32, eps: f32) -> f32 {
+    let t = ((eps - dist) / (2.0 * eps)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn alpha_over(dst: (f32, f32, f32, f32), src: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let sa = src.3;
+    if sa <= 0.0001 {
+        return dst;
     }
-    let rx = if px < x + r {
-        (x + r) - px
-    } else if px > x + w - r {
-        px - (x + w - r)
-    } else {
-        0.0
-    };
-    let ry = if py < y + r {
-        (y + r) - py
-    } else if py > y + h - r {
-        py - (y + h - r)
-    } else {
-        0.0
-    };
-    rx * rx + ry * ry <= r * r
+    let out_a = sa + dst.3 * (1.0 - sa);
+    if out_a <= 0.0001 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let out_r = (src.0 * sa + dst.0 * dst.3 * (1.0 - sa)) / out_a;
+    let out_g = (src.1 * sa + dst.1 * dst.3 * (1.0 - sa)) / out_a;
+    let out_b = (src.2 * sa + dst.2 * dst.3 * (1.0 - sa)) / out_a;
+    (out_r, out_g, out_b, out_a)
+}
+
+fn shade_rtools_mark(nx: f32, ny: f32, aa_eps: f32) -> (f32, f32, f32, f32) {
+    let mut col = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+    let d_leg = sd_kick_leg(nx, ny);
+    let a_leg = smoothstep_edge(d_leg, aa_eps);
+    if a_leg > 0.001 {
+        let t = ((ny - 0.50) / 0.44).clamp(0.0, 1.0);
+        let mut r = 14.0 + 38.0 * t;
+        let mut g = 165.0 + 58.0 * t;
+        let mut b = 233.0 - 28.0 * t;
+        let shadow = (1.0 - ((ny - 0.54) / 0.13).clamp(0.0, 1.0)) * 0.34;
+        r *= 1.0 - shadow;
+        g *= 1.0 - shadow;
+        b *= 1.0 - shadow;
+        let edge_glow = ((-d_leg) / 0.035).clamp(0.0, 1.0);
+        let rim = (1.0 - edge_glow) * 0.18 * (1.0 - shadow);
+        r += (255.0 - r) * rim;
+        g += (255.0 - g) * rim;
+        b += (255.0 - b) * rim;
+        col = alpha_over(col, (r, g, b, a_leg));
+    }
+
+    let d_spine = sd_rbox_asym(nx, ny, 0.225, 0.50, 0.115, 0.435, 0.068, 0.048);
+    let a_spine = smoothstep_edge(d_spine, aa_eps);
+    if a_spine > 0.001 {
+        let t = ((ny - 0.065) / 0.87).clamp(0.0, 1.0);
+        let mut r = 79.0 - 46.0 * t;
+        let mut g = 70.0 + 22.0 * t;
+        let mut b = 229.0 - 10.0 * t;
+        let ridge = (1.0 - ((nx - 0.145).abs() / 0.065).clamp(0.0, 1.0)).powi(2) * 0.22;
+        r += (180.0 - r) * ridge;
+        g += (210.0 - g) * ridge;
+        b += (255.0 - b) * ridge;
+        col = alpha_over(col, (r, g, b, a_spine));
+    }
+
+    let d_outer = sd_rbox_asym(nx, ny, 0.535, 0.325, 0.345, 0.260, 0.068, 0.260);
+    let d_inner = sd_rbox_asym(nx, ny, 0.515, 0.325, 0.175, 0.090, 0.032, 0.090);
+    let d_loop = d_outer.max(-d_inner).max(0.11 - nx);
+    let a_loop = smoothstep_edge(d_loop, aa_eps);
+    if a_loop > 0.001 {
+        let tx = ((nx - 0.11) / 0.77).clamp(0.0, 1.0);
+        let ty = ((ny - 0.065) / 0.52).clamp(0.0, 1.0);
+        let mut r = 59.0 - 10.0 * tx + 18.0 * (1.0 - ty);
+        let mut g = 115.0 + 78.0 * tx - 18.0 * ty;
+        let mut b = 246.0 + 6.0 * tx;
+        if ny > 0.40 && nx < 0.38 {
+            let fold = ((0.38 - nx) / 0.22).clamp(0.0, 1.0) * ((ny - 0.40) / 0.18).clamp(0.0, 1.0);
+            let dim = fold * 0.24;
+            r *= 1.0 - dim;
+            g *= 1.0 - dim;
+            b *= 1.0 - dim;
+        }
+        let top_sheen = (1.0 - (ty / 0.28).clamp(0.0, 1.0)) * (0.20 + 0.16 * tx);
+        r += (235.0 - r) * top_sheen;
+        g += (248.0 - g) * top_sheen;
+        b += (255.0 - b) * top_sheen;
+        col = alpha_over(col, (r, g, b, a_loop));
+    }
+
+    col
 }

@@ -104,6 +104,50 @@ pub fn shell_open(target: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Launches an executable or shortcut with UAC administrator elevation (`RunAs`).
+pub fn shell_open_as_admin(target: &str, args: &[&str]) -> Result<(), String> {
+    let target_esc = target.replace('\'', "''");
+    let ps_cmd = if args.is_empty() {
+        format!("Start-Process -FilePath '{target_esc}' -Verb RunAs")
+    } else {
+        let arg_list = args
+            .iter()
+            .map(|a| format!("'{}'", a.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("Start-Process -FilePath '{target_esc}' -ArgumentList @({arg_list}) -Verb RunAs")
+    };
+    Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("以管理员身份启动失败: {e}"))?;
+    Ok(())
+}
+
+/// Resolves a `.lnk` shortcut's real target path if available, otherwise returns the original path.
+pub fn resolve_shortcut_target(path: &str) -> String {
+    if !path.to_ascii_lowercase().ends_with(".lnk") {
+        return path.to_string();
+    }
+    let escaped = path.replace('\'', "''");
+    let script = format!(
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; $s=(New-Object -ComObject WScript.Shell).CreateShortcut('{escaped}'); if($s.TargetPath){{Write-Output $s.TargetPath}}"
+    );
+    if let Ok(out) = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        && out.status.success()
+    {
+        let resolved = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !resolved.is_empty() && Path::new(&resolved).exists() {
+            return resolved;
+        }
+    }
+    path.to_string()
+}
+
 /// Launches an executable directly with optional arguments.
 pub fn spawn_detached(exe: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new(exe);
@@ -227,7 +271,7 @@ pub fn write_file_elevated(dest_path: &str, content: &str) -> Result<(), String>
 }
 
 // ---------------------------------------------------------------------------
-// Native Win32 Window Polish (uTools-grade Instant Show, Rounded Corners, No Taskbar Icon)
+// Native Win32 Window Polish (Instant Show, Rounded Corners, No Taskbar Icon)
 // ---------------------------------------------------------------------------
 
 /// Configures a launcher window with:
@@ -258,7 +302,7 @@ pub fn configure_launcher_window(hwnd_raw: isize, skip_taskbar: bool) {
             std::mem::size_of::<BOOL>() as u32,
         );
 
-        // 3. Enforce taskbar exclusion for the main launcher window (tray-only like uTools)
+        // 3. Enforce taskbar exclusion for the main launcher window (tray-only mode)
         if skip_taskbar {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let desired = (ex | (WS_EX_TOOLWINDOW as isize)) & !(WS_EX_APPWINDOW as isize);
@@ -716,7 +760,7 @@ fn query_process_name(pid: u32) -> Option<String> {
 // Queries live OS modifier state (`LLKHF_ALTDOWN` + `GetAsyncKeyState`) instead of caching
 // local modifier booleans, so:
 // 1. Holding `Alt` across focus transitions and tapping `Space` repeatedly ALWAYS toggles cleanly
-//    without ever leaking spaces into the search box (matching uTools behavior, since RTools never
+//    without ever leaking spaces into the search box (since RTools never
 //    injects synthetic Alt key-ups when focusing).
 // 2. Lost key-up events (e.g. UIPI when Alt+Tab moves into an elevated/UAC window, lock screen,
 //    Alt+Shift IME switching, or third-party hooks swallowing Alt-up) can NEVER leave a stale
@@ -1049,7 +1093,7 @@ pub fn sample_screen_pixel(x: i32, y: i32) -> Option<(u8, u8, u8)> {
 // ---------------------------------------------------------------------------
 // Low-Level Global Mouse Hook (WH_MOUSE_LL) for Super Panel
 // ---------------------------------------------------------------------------
-// For LongRightClick (uTools-style), we DEFER the initial `WM_RBUTTONDOWN` by swallowing it
+// For LongRightClick mode, we DEFER the initial `WM_RBUTTONDOWN` by swallowing it
 // immediately so the underlying desktop/window NEVER sees a right-button press (preventing
 // desktop icon selection, rubber-band drag capture, or instant right-down actions):
 //   - Released before `long_press_ms`: replay synthetic `[RIGHTDOWN, RIGHTUP]` (normal context menu).

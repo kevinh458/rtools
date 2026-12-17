@@ -7,7 +7,7 @@ use launcher_core::settings::{
     AccentPreset, AppSettings, AppearanceMode, HotkeyPreset, LocalLaunchItem, ShowAnimationMode,
     SuperPanelTrigger, WindowPlaceMode,
 };
-use launcher_core::store::{self, AppReleaseInfo};
+use launcher_core::store::{self, AppReleaseInfo, DownloadProgress};
 use launcher_core::win_util;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -44,7 +44,11 @@ pub enum SyncBgEvent {
 
 pub enum UpdateBgEvent {
     Checked(Result<Option<AppReleaseInfo>, String>),
-    Downloaded(Result<PathBuf, String>),
+    Progress(DownloadProgress),
+    Downloaded {
+        hot_update: bool,
+        result: Result<PathBuf, String>,
+    },
 }
 
 #[derive(Default)]
@@ -84,8 +88,10 @@ pub struct SettingsViewState {
     pub sync_rx: Receiver<SyncBgEvent>,
     pub update_checking: bool,
     pub update_downloading: bool,
+    pub update_progress: Option<DownloadProgress>,
     pub update_status: String,
     pub latest_release: Option<AppReleaseInfo>,
+    pub want_quit_for_update: bool,
     pub update_tx: Sender<UpdateBgEvent>,
     pub update_rx: Receiver<UpdateBgEvent>,
 }
@@ -112,16 +118,18 @@ impl SettingsViewState {
             stats_cache: Vec::new(),
             stats_dirty: true,
             syncing: false,
-            sync_status: "所有插件数据已按 uTools 规范存入本地统一文档库（支持增量云同步）".to_string(),
+            sync_status: "所有插件数据已按统一版本化文档库格式存储于本地（支持增量云同步）".to_string(),
             sync_tx,
             sync_rx,
             update_checking: false,
             update_downloading: false,
+            update_progress: None,
             update_status: format!(
                 "当前版本 v{}，点击「检查更新」获取最新 Release",
                 env!("CARGO_PKG_VERSION")
             ),
             latest_release: None,
+            want_quit_for_update: false,
             update_tx,
             update_rx,
         }
@@ -150,28 +158,62 @@ impl SettingsViewState {
         });
     }
 
-    pub fn trigger_download_installer(
+    pub fn trigger_download_update(
         &mut self,
         url: String,
         filename: String,
         mirror_prefix: String,
         expected_sha256: Option<String>,
+        hot_update: bool,
         waker: Option<Waker>,
     ) {
         if self.update_downloading {
             return;
         }
         self.update_downloading = true;
-        self.update_status = format!("正在下载安装包 {filename} …");
+        self.update_progress = Some(DownloadProgress {
+            label: if hot_update {
+                format!("正在下载热更新包 {filename}")
+            } else {
+                format!("正在下载安装包 {filename}")
+            },
+            downloaded: 0,
+            total: None,
+            step_index: 1,
+            step_total: 1,
+        });
+        self.update_status = if hot_update {
+            format!("正在下载热更新包 {filename} …")
+        } else {
+            format!("正在下载安装包 {filename} …")
+        };
         let tx = self.update_tx.clone();
+        let label = self.update_progress.as_ref().unwrap().label.clone();
         std::thread::spawn(move || {
-            let res = store::download_app_installer(
+            let progress_tx = tx.clone();
+            let progress_waker = waker.clone();
+            let res = store::download_app_asset_with_progress(
                 &url,
                 &filename,
                 &mirror_prefix,
                 expected_sha256.as_deref(),
+                move |downloaded, total| {
+                    let _ = progress_tx.send(UpdateBgEvent::Progress(DownloadProgress {
+                        label: label.clone(),
+                        downloaded,
+                        total,
+                        step_index: 1,
+                        step_total: 1,
+                    }));
+                    if let Some(ref w) = progress_waker {
+                        w.wake();
+                    }
+                },
             );
-            let _ = tx.send(UpdateBgEvent::Downloaded(res));
+            let _ = tx.send(UpdateBgEvent::Downloaded {
+                hot_update,
+                result: res,
+            });
             if let Some(w) = waker {
                 w.wake();
             }
@@ -225,24 +267,65 @@ impl SettingsViewState {
                     self.update_checking = false;
                     self.update_status = format!("✗ {e}");
                 }
-                UpdateBgEvent::Downloaded(Ok(path)) => {
+                UpdateBgEvent::Progress(p) => {
+                    if let Some(total) = p.total {
+                        let pct = p.percent_u8().unwrap_or(0);
+                        self.update_status = format!(
+                            "{} · {} / {} ({pct}%)",
+                            p.label,
+                            format_bytes_human(p.downloaded),
+                            format_bytes_human(total)
+                        );
+                    } else {
+                        self.update_status = format!(
+                            "{} · 已下载 {}",
+                            p.label,
+                            format_bytes_human(p.downloaded)
+                        );
+                    }
+                    self.update_progress = Some(p);
+                }
+                UpdateBgEvent::Downloaded {
+                    hot_update,
+                    result: Ok(path),
+                } => {
                     self.update_downloading = false;
-                    let p_str = path.to_string_lossy().into_owned();
-                    match win_util::shell_open(&p_str) {
-                        Ok(()) => {
-                            let m = format!("✓ 安装包已启动：{p_str}");
-                            self.update_status = m.clone();
-                            msg = Some(m);
+                    self.update_progress = None;
+                    if hot_update {
+                        match store::apply_seamless_hot_update(&path) {
+                            Ok(()) => {
+                                let m = "✓ 更新包已就绪，正在无缝重启以完成更新…".to_string();
+                                self.update_status = m.clone();
+                                self.want_quit_for_update = true;
+                                msg = Some(m);
+                            }
+                            Err(e) => {
+                                let m = format!("热更新应用失败：{e}（可点击下方下载安装包手动安装）");
+                                self.update_status = m.clone();
+                                msg = Some(m);
+                            }
                         }
-                        Err(e) => {
-                            let m = format!("已下载到 {p_str}，但启动失败：{e}");
-                            self.update_status = m.clone();
-                            msg = Some(m);
+                    } else {
+                        let p_str = path.to_string_lossy().into_owned();
+                        match win_util::shell_open(&p_str) {
+                            Ok(()) => {
+                                let m = format!("✓ 安装包已启动：{p_str}");
+                                self.update_status = m.clone();
+                                msg = Some(m);
+                            }
+                            Err(e) => {
+                                let m = format!("已下载到 {p_str}，但启动失败：{e}");
+                                self.update_status = m.clone();
+                                msg = Some(m);
+                            }
                         }
                     }
                 }
-                UpdateBgEvent::Downloaded(Err(e)) => {
+                UpdateBgEvent::Downloaded {
+                    result: Err(e), ..
+                } => {
                     self.update_downloading = false;
+                    self.update_progress = None;
                     self.update_status = format!("✗ {e}");
                     msg = Some(e);
                 }
@@ -275,7 +358,7 @@ impl SettingsViewState {
         }
 
         ui.row().fill().children(|ui| {
-            // Left uTools-style grouped navigation sidebar
+            // Left grouped navigation sidebar
             ui.column()
                 .w(186)
                 .h_fill()
@@ -305,7 +388,7 @@ impl SettingsViewState {
                     ui.spacer();
                     ui.separator();
 
-                    // Bottom Plugin Market entry (mirroring uTools bottom-left market button)
+                    // Bottom Plugin Market entry
                     let (_, m_resp) = ui
                         .row()
                         .w_fill()
@@ -457,8 +540,9 @@ impl SettingsViewState {
             .gap(12)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
-                // 搜索框快捷键 (uTools-style box + quick chips)
+                // 搜索框快捷键
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.text("搜索框快捷键").font_medium().w_fill();
                     ui.column().gap(4).items_end().children(|ui| {
@@ -556,6 +640,7 @@ impl SettingsViewState {
             .gap(12)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 // 启用超级面板
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
@@ -771,6 +856,7 @@ impl SettingsViewState {
             .gap(12)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 // Auto-start
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
@@ -1104,6 +1190,7 @@ impl SettingsViewState {
                 .items_center()
                 .rounded_lg()
                 .bg(t.surface)
+                .border(1.0, t.border)
                 .children(|ui| {
                     let rocket_bmp = icon_util::get_plugin_bitmap("local-launch");
                     ui.image(&rocket_bmp).size(42, 42);
@@ -1244,13 +1331,14 @@ impl SettingsViewState {
         let total_docs: usize = self.stats_cache.iter().map(|s| s.active_docs).sum();
         let cloud_enabled = settings.cloud_sync.provider != CloudSyncProvider::Disabled;
 
-        // Top uTools-style 3-column summary header (Screenshot 5)
+        // Top 3-column summary header
         ui.column()
             .w_fill()
             .p(16)
             .gap(10)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 // Top-right usage badge
                 ui.row().w_fill().items_center().children(|ui| {
@@ -1600,6 +1688,7 @@ impl SettingsViewState {
             .gap(10)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.text("云端同步服务配置").font_semibold();
@@ -1745,6 +1834,7 @@ impl SettingsViewState {
             .gap(12)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 // Appearance mode
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
@@ -1853,7 +1943,7 @@ impl SettingsViewState {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
                         ui.text("主界面每行图标数").font_medium();
-                        ui.text("参考 uTools 默认 9 列网格，可按喜好调宽或紧凑")
+                        ui.text("默认 9 列网格，可按屏幕宽度与喜好调宽或紧凑")
                             .text_sm()
                             .muted();
                     });
@@ -1911,6 +2001,7 @@ impl SettingsViewState {
             .items_center()
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 ui.column().w_fill().gap(2).children(|ui| {
                     ui.text(format_args!("当前已索引 {app_count} 个本地与系统应用"))
@@ -1937,6 +2028,7 @@ impl SettingsViewState {
             .gap(10)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 ui.row().w_fill().items_center().children(|ui| {
                     ui.text("自定义扫描目录（绿色软件 / 工具目录）").font_medium();
@@ -2037,6 +2129,7 @@ impl SettingsViewState {
                 .items_center()
                 .rounded_lg()
                 .bg(t.surface)
+                .border(1.0, t.border)
                 .children(|ui| {
                     ui.text("尚未安装任何插件").font_semibold();
                     ui.text("前往插件应用市场，一键安装 JSON 编辑器、录屏助手、Pulse 搜索、远程桌面、Hosts 切换、关闭进程等全部官方插件")
@@ -2070,6 +2163,7 @@ impl SettingsViewState {
                 .items_center()
                 .rounded_lg()
                 .bg(t.surface)
+                .border(1.0, t.border)
                 .children(|ui| {
                     ui.image(&bmp).size(34, 34);
                     ui.column().w_fill().gap(3).children(|ui| {
@@ -2132,6 +2226,7 @@ impl SettingsViewState {
             .gap(10)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.text("RTools 效率启动器").font_semibold();
@@ -2150,21 +2245,26 @@ impl SettingsViewState {
 
         // Software update card
         let mut do_check = false;
-        let mut do_download: Option<(String, String, Option<String>)> = None;
+        let mut do_download: Option<(String, String, Option<String>, bool)> = None;
         let mut open_url: Option<String> = None;
 
         ui.column()
             .w_fill()
-            .p(14)
+            .p(16)
             .gap(10)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(8).children(|ui| {
                     ui.text("软件更新").font_semibold();
                     if let Some(ref rel) = self.latest_release {
                         if rel.has_update {
-                            ui.badge(format_args!("发现新版 v{}", rel.version)).primary();
+                            if rel.prefers_hot_update(env!("CARGO_PKG_VERSION")) {
+                                ui.badge(format_args!("热更新 v{}", rel.version)).primary();
+                            } else {
+                                ui.badge(format_args!("大版本 v{}", rel.version)).primary();
+                            }
                         } else {
                             ui.badge("已是最新");
                         }
@@ -2175,16 +2275,47 @@ impl SettingsViewState {
                     } else {
                         "检查更新"
                     };
-                    if ui.button(btn_label).outline().small().clicked() && !self.update_checking {
+                    if ui.button(btn_label).outline().small().clicked()
+                        && !self.update_checking
+                        && !self.update_downloading
+                    {
                         do_check = true;
                     }
                 });
 
                 ui.text(&self.update_status).text_sm().muted();
 
+                if self.update_downloading
+                    && let Some(ref prog) = self.update_progress
+                {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.progress(prog.fraction()).w_fill();
+                        ui.row().w_fill().items_center().children(|ui| {
+                            let detail = if let Some(total) = prog.total {
+                                format!(
+                                    "{} / {}",
+                                    format_bytes_human(prog.downloaded),
+                                    format_bytes_human(total)
+                                )
+                            } else {
+                                format!("已下载 {}", format_bytes_human(prog.downloaded))
+                            };
+                            ui.text(detail).text_sm().muted();
+                            ui.spacer();
+                            if let Some(pct) = prog.percent_u8() {
+                                ui.text(format_args!("{pct}%"))
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(t.accent);
+                            }
+                        });
+                    });
+                }
+
                 if let Some(ref rel) = self.latest_release
                     && rel.has_update
                 {
+                    let hot_preferred = rel.prefers_hot_update(env!("CARGO_PKG_VERSION"));
                     if !rel.notes.is_empty() {
                         let preview: String = rel.notes.lines().take(6).collect::<Vec<_>>().join("\n");
                         ui.column()
@@ -2192,6 +2323,7 @@ impl SettingsViewState {
                             .p(10)
                             .rounded_md()
                             .bg(t.background)
+                            .border(1.0, t.border)
                             .children(|ui| {
                                 ui.text(format_args!("更新内容 ({})", rel.name))
                                     .text_sm()
@@ -2200,9 +2332,42 @@ impl SettingsViewState {
                             });
                     }
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if let Some(ref setup_url) = rel.setup_url {
+                        if hot_preferred
+                            && let Some(ref portable_url) = rel.portable_url
+                        {
+                            let dl_label = if self.update_downloading {
+                                "正在下载热更新…".to_string()
+                            } else {
+                                format!("立即更新并重启 v{}", rel.version)
+                            };
+                            if ui.button(dl_label).primary().small().clicked()
+                                && !self.update_downloading
+                            {
+                                let fname = format!("RTools-v{}-windows-x64-portable.zip", rel.version);
+                                do_download = Some((
+                                    portable_url.clone(),
+                                    fname,
+                                    rel.portable_sha256.clone(),
+                                    true,
+                                ));
+                            }
+                            if let Some(ref setup_url) = rel.setup_url
+                                && ui.button("下载安装包").outline().small().clicked()
+                                && !self.update_downloading
+                            {
+                                let fname = format!("RTools-v{}-windows-x64-setup.exe", rel.version);
+                                do_download = Some((
+                                    setup_url.clone(),
+                                    fname,
+                                    rel.setup_sha256.clone(),
+                                    false,
+                                ));
+                            }
+                        } else if let Some(ref setup_url) = rel.setup_url {
                             let dl_label = if self.update_downloading {
                                 "正在下载安装包…".to_string()
+                            } else if store::is_major_upgrade(env!("CARGO_PKG_VERSION"), &rel.version) {
+                                format!("下载大版本安装包 v{}", rel.version)
                             } else {
                                 format!("下载并安装 v{}", rel.version)
                             };
@@ -2210,22 +2375,38 @@ impl SettingsViewState {
                                 && !self.update_downloading
                             {
                                 let fname = format!("RTools-v{}-windows-x64-setup.exe", rel.version);
-                                do_download =
-                                    Some((setup_url.clone(), fname, rel.setup_sha256.clone()));
+                                do_download = Some((
+                                    setup_url.clone(),
+                                    fname,
+                                    rel.setup_sha256.clone(),
+                                    false,
+                                ));
                             }
                         }
-                        if ui.button("打开下载页面").outline().small().clicked() {
+                        if ui.button("打开下载页面").ghost().small().clicked() {
                             open_url = Some(rel.html_url.clone());
                         }
                     });
+                    if hot_preferred {
+                        ui.text("常规小版本支持极速无缝热更新：下载后自动替换并重启，无需运行安装向导")
+                            .text_sm()
+                            .muted();
+                    }
                 }
             });
 
         if do_check {
             self.trigger_update_check(waker.clone());
         }
-        if let Some((url, fname, sha256)) = do_download {
-            self.trigger_download_installer(url, fname, mirror_prefix.to_string(), sha256, waker);
+        if let Some((url, fname, sha256, hot_update)) = do_download {
+            self.trigger_download_update(
+                url,
+                fname,
+                mirror_prefix.to_string(),
+                sha256,
+                hot_update,
+                waker,
+            );
         }
         if let Some(url) = open_url {
             let _ = win_util::shell_open(&url);
@@ -2234,10 +2415,11 @@ impl SettingsViewState {
 
         ui.column()
             .w_fill()
-            .p(14)
+            .p(16)
             .gap(8)
             .rounded_lg()
             .bg(t.surface)
+            .border(1.0, t.border)
             .children(|ui| {
                 ui.text("常用快捷键一览").font_semibold();
                 let keys = [

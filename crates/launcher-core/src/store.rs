@@ -1,10 +1,15 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::io::Read;
-use std::path::PathBuf;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::plugin::{DynamicFeatureSpec, DynamicPluginManifest, InstalledDynamicPlugin};
+use crate::win_util::CREATE_NO_WINDOW;
 
 /// Default free registry URL (Cloudflare Pages direct CDN, synced automatically by GitHub Actions).
 pub const DEFAULT_REGISTRY_URL: &str = "https://rtools-plugins.pages.dev/registry.json";
@@ -19,10 +24,42 @@ pub const APP_GITHUB_REPO: &str = "kevinh458/rtools";
 /// and the user has not configured a custom mirror prefix.
 const FALLBACK_GITHUB_MIRRORS: &[&str] = &["https://ghfast.top", "https://gh-proxy.com"];
 
+fn default_true() -> bool {
+    true
+}
+
+/// A single plugin repository source (`registry.json` URL or local JSON path).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginRepoSource {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub builtin: bool,
+}
+
+impl PluginRepoSource {
+    pub fn official() -> Self {
+        Self {
+            id: "official".to_string(),
+            name: "RTools 官方源".to_string(),
+            url: DEFAULT_REGISTRY_URL.to_string(),
+            enabled: true,
+            builtin: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoreSettings {
+    #[serde(default)]
     pub registry_url: String,
+    #[serde(default)]
     pub mirror_prefix: String,
+    #[serde(default)]
+    pub sources: Vec<PluginRepoSource>,
 }
 
 impl Default for StoreSettings {
@@ -30,8 +67,153 @@ impl Default for StoreSettings {
         Self {
             registry_url: DEFAULT_REGISTRY_URL.to_string(),
             mirror_prefix: String::new(),
+            sources: vec![PluginRepoSource::official()],
         }
     }
+}
+
+impl StoreSettings {
+    /// Migrates legacy single-`registry_url` settings and guarantees the built-in official source exists.
+    pub fn normalize(&mut self) -> bool {
+        let mut changed = false;
+        let legacy_url = self.registry_url.trim().to_string();
+        if legacy_url.is_empty()
+            || legacy_url.contains("YOUR_GITHUB_USER")
+            || legacy_url
+                == "https://raw.githubusercontent.com/kevinh458/rtools-plugins/main/registry.json"
+        {
+            if self.registry_url != DEFAULT_REGISTRY_URL {
+                self.registry_url = DEFAULT_REGISTRY_URL.to_string();
+                changed = true;
+            }
+        }
+
+        if self.sources.is_empty() {
+            self.sources.push(PluginRepoSource::official());
+            if !legacy_url.is_empty()
+                && !legacy_url.contains("YOUR_GITHUB_USER")
+                && legacy_url != DEFAULT_REGISTRY_URL
+                && legacy_url
+                    != "https://raw.githubusercontent.com/kevinh458/rtools-plugins/main/registry.json"
+            {
+                self.sources.push(PluginRepoSource {
+                    id: "custom-migrated".to_string(),
+                    name: "自定义插件源".to_string(),
+                    url: legacy_url,
+                    enabled: true,
+                    builtin: false,
+                });
+            }
+            changed = true;
+        } else if !self.sources.iter().any(|s| s.builtin || s.id == "official") {
+            self.sources.insert(0, PluginRepoSource::official());
+            changed = true;
+        }
+
+        for src in &mut self.sources {
+            if src.builtin
+                && (src.url.trim().is_empty()
+                    || src.url
+                        == "https://raw.githubusercontent.com/kevinh458/rtools-plugins/main/registry.json")
+            {
+                src.url = DEFAULT_REGISTRY_URL.to_string();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn enabled_sources(&self) -> Vec<PluginRepoSource> {
+        self.sources
+            .iter()
+            .filter(|s| s.enabled && !s.url.trim().is_empty())
+            .cloned()
+            .collect()
+    }
+
+    pub fn add_custom_source(&mut self, name: &str, url: &str) -> Result<(), String> {
+        let clean_url = url.trim();
+        if clean_url.is_empty() {
+            return Err("请填写有效的插件源 registry.json 地址或本地路径".to_string());
+        }
+        if self
+            .sources
+            .iter()
+            .any(|s| s.url.trim().eq_ignore_ascii_case(clean_url))
+        {
+            return Err("该插件仓库地址已存在".to_string());
+        }
+        let clean_name = if name.trim().is_empty() {
+            infer_repo_name(clean_url)
+        } else {
+            name.trim().to_string()
+        };
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        self.sources.push(PluginRepoSource {
+            id: format!("custom-{ts}"),
+            name: clean_name,
+            url: clean_url.to_string(),
+            enabled: true,
+            builtin: false,
+        });
+        Ok(())
+    }
+
+    pub fn remove_source(&mut self, id: &str) -> bool {
+        let before = self.sources.len();
+        self.sources.retain(|s| s.builtin || s.id != id);
+        self.sources.len() != before
+    }
+}
+
+fn infer_repo_name(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) {
+        let host = rest.split('/').next().unwrap_or("自定义仓库");
+        return host.to_string();
+    }
+    Path::new(url)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("本地插件源")
+        .to_string()
+}
+
+/// Real-time download progress payload shared by plugin installs and host self-updates.
+#[derive(Debug, Clone)]
+pub struct DownloadProgress {
+    pub label: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub step_index: usize,
+    pub step_total: usize,
+}
+
+impl DownloadProgress {
+    pub fn fraction(&self) -> Option<f64> {
+        let total = self.total?;
+        if total == 0 {
+            return None;
+        }
+        Some((self.downloaded as f64 / total as f64).clamp(0.0, 1.0))
+    }
+
+    pub fn percent_u8(&self) -> Option<u8> {
+        self.fraction().map(|f| (f * 100.0).round() as u8)
+    }
+}
+
+/// Per-repository fetch outcome recorded during multi-registry aggregation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoFetchStatus {
+    pub source_id: String,
+    pub source_name: String,
+    pub url: String,
+    pub plugin_count: usize,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +250,11 @@ pub struct RemotePluginEntry {
     pub size_kb: u64,
     #[serde(default)]
     pub updated_at: String,
+    /// Populated at fetch time to indicate which configured repository provided this plugin.
+    #[serde(default)]
+    pub source_id: String,
+    #[serde(default)]
+    pub source_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -76,6 +263,8 @@ pub struct RemoteRegistry {
     pub registry_name: String,
     #[serde(default)]
     pub plugins: Vec<RemotePluginEntry>,
+    #[serde(default)]
+    pub source_statuses: Vec<RepoFetchStatus>,
 }
 
 /// Information about the latest RTools application release (from Cloudflare Pages CDN or GitHub Releases).
@@ -144,6 +333,22 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
 /// Returns `true` if `candidate` is strictly newer than `current`.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     compare_versions(candidate, current) == Ordering::Greater
+}
+
+/// Returns `true` when `candidate` jumps to a higher SemVer major version (e.g. `0.x -> 1.0` or `1.x -> 2.0`),
+/// indicating the full installer wizard should be preferred over a seamless binary hot-swap.
+pub fn is_major_upgrade(current: &str, candidate: &str) -> bool {
+    parse_semver(candidate).0 > parse_semver(current).0
+}
+
+impl AppReleaseInfo {
+    /// Patch and minor updates with a portable zip artifact perform a fast seamless hot-update
+    /// (replace executable + instant restart), while major upgrades fall back to the full installer.
+    pub fn prefers_hot_update(&self, current_version: &str) -> bool {
+        self.has_update
+            && !is_major_upgrade(current_version, &self.version)
+            && self.portable_url.is_some()
+    }
 }
 
 /// Evaluates whether `current` satisfies a comma-separated SemVer constraint string
@@ -269,12 +474,169 @@ pub fn fetch_registry_with_mirror(url: &str, mirror_prefix: &str) -> Result<Remo
     serde_json::from_str(&body).map_err(|e| format!("解析 registry.json 失败: {e}"))
 }
 
+/// Fetches and merges plugin catalogs from all enabled repositories in parallel.
+/// When multiple repositories provide the same plugin `id`, the higher SemVer version wins
+/// (ties preserve repository priority order). Partial failures do not block healthy sources.
+pub fn fetch_multi_registries(
+    sources: &[PluginRepoSource],
+    mirror_prefix: &str,
+) -> Result<RemoteRegistry, String> {
+    let active: Vec<PluginRepoSource> = sources
+        .iter()
+        .filter(|s| s.enabled && !s.url.trim().is_empty())
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return Err("未启用任何插件仓库，请在源配置中启用或添加仓库".to_string());
+    }
+
+    let handles: Vec<_> = active
+        .into_iter()
+        .map(|src| {
+            let mirror = mirror_prefix.to_string();
+            std::thread::spawn(move || {
+                let res = fetch_registry_with_mirror(&src.url, &mirror);
+                (src, res)
+            })
+        })
+        .collect();
+
+    let mut merged_plugins: Vec<RemotePluginEntry> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut statuses: Vec<RepoFetchStatus> = Vec::new();
+    let mut ok_count = 0usize;
+    let mut first_err: Option<String> = None;
+
+    for handle in handles {
+        let Ok((src, res)) = handle.join() else {
+            continue;
+        };
+        match res {
+            Ok(mut reg) => {
+                ok_count += 1;
+                let display_name = if !src.name.trim().is_empty() {
+                    src.name.trim().to_string()
+                } else if !reg.registry_name.trim().is_empty() {
+                    reg.registry_name.trim().to_string()
+                } else {
+                    infer_repo_name(&src.url)
+                };
+                let count = reg.plugins.len();
+                for mut p in reg.plugins.drain(..) {
+                    p.source_id = src.id.clone();
+                    p.source_name = display_name.clone();
+                    if let Some(&existing_idx) = index_by_id.get(&p.id) {
+                        if is_newer_version(&merged_plugins[existing_idx].version, &p.version) {
+                            merged_plugins[existing_idx] = p;
+                        }
+                    } else {
+                        let idx = merged_plugins.len();
+                        index_by_id.insert(p.id.clone(), idx);
+                        merged_plugins.push(p);
+                    }
+                }
+                statuses.push(RepoFetchStatus {
+                    source_id: src.id,
+                    source_name: display_name,
+                    url: src.url,
+                    plugin_count: count,
+                    error: None,
+                });
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(format!("{}：{e}", src.name));
+                }
+                statuses.push(RepoFetchStatus {
+                    source_id: src.id,
+                    source_name: src.name,
+                    url: src.url,
+                    plugin_count: 0,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+
+    if ok_count == 0 {
+        return Err(first_err.unwrap_or_else(|| "所有插件仓库均拉取失败".to_string()));
+    }
+
+    let registry_name = if statuses.len() == 1 {
+        statuses[0].source_name.clone()
+    } else {
+        format!("已聚合 {} 个插件仓库", ok_count)
+    };
+
+    Ok(RemoteRegistry {
+        registry_name,
+        plugins: merged_plugins,
+        source_statuses: statuses,
+    })
+}
+
+fn read_response_with_progress<F>(
+    resp: ureq::Response,
+    max_bytes: u64,
+    fallback_total: Option<u64>,
+    mut on_progress: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    let total = resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .or(fallback_total.filter(|&n| n > 0));
+
+    let mut reader = resp.into_reader().take(max_bytes);
+    let mut bytes = Vec::with_capacity(total.unwrap_or(64 * 1024).min(8 * 1024 * 1024) as usize);
+    let mut buf = [0u8; 32 * 1024];
+    let mut last_emit = Instant::now();
+    let mut last_bytes = 0u64;
+
+    on_progress(0, total);
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("读取下载数据失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        let cur = bytes.len() as u64;
+        if cur.saturating_sub(last_bytes) >= 48 * 1024
+            || last_emit.elapsed() >= Duration::from_millis(60)
+        {
+            on_progress(cur, total);
+            last_bytes = cur;
+            last_emit = Instant::now();
+        }
+    }
+    let final_len = bytes.len() as u64;
+    on_progress(final_len, total.or(Some(final_len)));
+    Ok(bytes)
+}
+
 /// Downloads, verifies (SHA-256), and installs/updates a remote Rust plugin into
 /// `%LOCALAPPDATA%\RTools\plugins\<id>\`.
 pub fn install_remote_plugin(
     entry: &RemotePluginEntry,
     mirror_prefix: &str,
 ) -> Result<InstalledDynamicPlugin, String> {
+    install_remote_plugin_with_progress(entry, mirror_prefix, |_, _| {})
+}
+
+/// Same as [`install_remote_plugin`], reporting incremental `(downloaded_bytes, total_bytes)` progress.
+pub fn install_remote_plugin_with_progress<F>(
+    entry: &RemotePluginEntry,
+    mirror_prefix: &str,
+    on_progress: F,
+) -> Result<InstalledDynamicPlugin, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let host_ver = env!("CARGO_PKG_VERSION");
     if let Some(proto) = entry.panel_protocol
         && proto > crate::panel::PANEL_PROTOCOL_VERSION
@@ -298,11 +660,12 @@ pub fn install_remote_plugin(
     let resp = http_get_with_fallback(&entry.download_url, mirror_prefix, 60, false)
         .map_err(|e| format!("下载插件 {} 失败: {e}", entry.name))?;
 
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(64 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("读取插件安装包失败: {e}"))?;
+    let fallback_total = if entry.size_kb > 0 {
+        Some(entry.size_kb * 1024)
+    } else {
+        None
+    };
+    let bytes = read_response_with_progress(resp, 64 * 1024 * 1024, fallback_total, on_progress)?;
 
     let is_wasm = entry
         .download_url
@@ -615,27 +978,39 @@ fn verify_sha256_bytes(bytes: &[u8], expected_sha256: Option<&str>) -> Result<()
     Ok(())
 }
 
-/// Downloads a remote installer asset into `%TEMP%\RTools-Update\<filename>`,
-/// verifying SHA-256 integrity when `expected_sha256` is provided.
+/// Downloads a remote release asset (installer `.exe` or portable `.zip`) into
+/// `%TEMP%\RTools-Update\<filename>`, verifying SHA-256 integrity when provided.
 pub fn download_app_installer(
     url: &str,
     filename: &str,
     mirror_prefix: &str,
     expected_sha256: Option<&str>,
 ) -> Result<PathBuf, String> {
+    download_app_asset_with_progress(url, filename, mirror_prefix, expected_sha256, |_, _| {})
+}
+
+/// Same as [`download_app_installer`], reporting incremental `(downloaded_bytes, total_bytes)` progress.
+pub fn download_app_asset_with_progress<F>(
+    url: &str,
+    filename: &str,
+    mirror_prefix: &str,
+    expected_sha256: Option<&str>,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, Option<u64>),
+{
     let resp = http_get_with_fallback(url, mirror_prefix, 120, false)
-        .map_err(|e| format!("下载安装包失败: {e}"))?;
+        .map_err(|e| format!("下载更新包失败: {e}"))?;
 
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(128 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("读取安装包数据失败: {e}"))?;
+    let bytes = read_response_with_progress(resp, 128 * 1024 * 1024, None, on_progress)?;
 
-    if filename.to_ascii_lowercase().ends_with(".exe")
-        && (bytes.len() < 2 || &bytes[0..2] != b"MZ")
-    {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".exe") && (bytes.len() < 2 || &bytes[0..2] != b"MZ") {
         return Err("下载的安装包无效（可能被网络代理拦截），请尝试在浏览器中下载".to_string());
+    }
+    if lower.ends_with(".zip") && (bytes.len() < 4 || &bytes[0..2] != b"PK") {
+        return Err("下载的便携更新包无效（可能被网络代理拦截），请尝试使用安装包更新".to_string());
     }
 
     verify_sha256_bytes(&bytes, expected_sha256)?;
@@ -643,8 +1018,165 @@ pub fn download_app_installer(
     let dir = std::env::temp_dir().join("RTools-Update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新临时目录失败: {e}"))?;
     let dest = dir.join(filename);
-    std::fs::write(&dest, &bytes).map_err(|e| format!("保存安装包失败: {e}"))?;
+    std::fs::write(&dest, &bytes).map_err(|e| format!("保存更新包失败: {e}"))?;
     Ok(dest)
+}
+
+/// Extracts `RTools.exe` from a downloaded portable `.zip` and launches a hidden self-swap script
+/// that waits for this process to exit, atomically replaces the current executable, and restarts RTools.
+/// Caller should immediately invoke `app.quit()` upon `Ok(())`.
+pub fn apply_seamless_hot_update(portable_zip: &Path) -> Result<(), String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let current_dir = current_exe
+        .parent()
+        .ok_or_else(|| "无法定位当前程序目录".to_string())?;
+
+    let work_dir = std::env::temp_dir().join("RTools-Update");
+    let extract_dir = work_dir.join("extracted");
+    if extract_dir.exists() {
+        let _ = std::fs::remove_dir_all(&extract_dir);
+    }
+    std::fs::create_dir_all(&extract_dir).map_err(|e| format!("创建解压目录失败: {e}"))?;
+
+    // Extract portable zip using Windows built-in PowerShell Expand-Archive (zero external deps)
+    let zip_esc = portable_zip.to_string_lossy().replace('\'', "''");
+    let dst_esc = extract_dir.to_string_lossy().replace('\'', "''");
+    let expand_cmd = format!(
+        "Expand-Archive -LiteralPath '{zip_esc}' -DestinationPath '{dst_esc}' -Force"
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", &expand_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("解压更新包失败: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("解压更新包失败: {err}"));
+    }
+
+    // Locate extracted RTools.exe
+    let new_exe = find_extracted_rtools_exe(&extract_dir)
+        .ok_or_else(|| "更新包中未找到 RTools.exe".to_string())?;
+    let head = std::fs::read(&new_exe).map_err(|e| format!("读取新版程序失败: {e}"))?;
+    if head.len() < 2 || &head[0..2] != b"MZ" {
+        return Err("解压出的 RTools.exe 校验失败".to_string());
+    }
+
+    // Probe write permission in the current executable directory
+    let probe = current_dir.join(format!(".rtools_upd_probe_{}.tmp", std::process::id()));
+    let can_write_directly = std::fs::write(&probe, b"ok").is_ok();
+    if can_write_directly {
+        let _ = std::fs::remove_file(&probe);
+    }
+
+    let pid = std::process::id();
+    let cur_str = current_exe.to_string_lossy().replace('\'', "''");
+    let new_str = new_exe.to_string_lossy().replace('\'', "''");
+    let old_str = format!("{cur_str}.old");
+    let script_path = work_dir.join("apply_hot_update.ps1");
+
+    let ps_script = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+$oldPid = {pid}
+$target = '{cur_str}'
+$source = '{new_str}'
+$backup = '{old_str}'
+
+Wait-Process -Id $oldPid -Timeout 12 -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 180
+
+$replaced = $false
+for ($i = 0; $i -lt 25; $i++) {{
+    try {{
+        if (Test-Path -LiteralPath $backup) {{
+            Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+        }}
+        if (Test-Path -LiteralPath $target) {{
+            Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop
+        }}
+        Copy-Item -LiteralPath $source -Destination $target -Force -ErrorAction Stop
+        $replaced = $true
+        break
+    }} catch {{
+        Start-Sleep -Milliseconds 200
+    }}
+}}
+
+if (-not $replaced -and (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $target)) {{
+    Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue
+}}
+
+if (Test-Path -LiteralPath $target) {{
+    Start-Process -FilePath $target
+}}
+Start-Sleep -Milliseconds 600
+Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+"#
+    );
+    std::fs::write(&script_path, ps_script).map_err(|e| format!("写入更新脚本失败: {e}"))?;
+
+    if can_write_directly {
+        Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("启动热更新脚本失败: {e}"))?;
+    } else {
+        let sp_esc = script_path.to_string_lossy().replace('\'', "''");
+        let elevate_cmd = format!(
+            "Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -ArgumentList @('-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File','{sp_esc}')"
+        );
+        Command::new("powershell.exe")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &elevate_cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("请求管理员权限应用热更新失败: {e}"))?;
+    }
+
+    Ok(())
+}
+
+fn find_extracted_rtools_exe(dir: &Path) -> Option<PathBuf> {
+    let direct = dir.join("RTools.exe");
+    if direct.exists() {
+        return Some(direct);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("RTools.exe"))
+        {
+            return Some(p);
+        }
+        if p.is_dir()
+            && let Some(found) = find_extracted_rtools_exe(&p)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Cleans up any lingering `.old` binary left over from a previous seamless hot-update.
+pub fn cleanup_stale_update_artifacts() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = PathBuf::from(format!("{}.old", exe.to_string_lossy()));
+        if old.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
 }
 
 /// Removes an installed dynamic plugin directory.
@@ -751,5 +1283,28 @@ mod tests {
         assert!(verify_sha256_bytes(payload, Some(&digest)).is_ok());
         assert!(verify_sha256_bytes(payload, Some(&digest.to_uppercase())).is_ok());
         assert!(verify_sha256_bytes(payload, Some("0000")).is_err());
+    }
+
+    #[test]
+    fn major_upgrade_detection_and_multi_source_normalize() {
+        assert!(!is_major_upgrade("0.2.7", "0.2.8"));
+        assert!(!is_major_upgrade("0.2.7", "0.3.0"));
+        assert!(is_major_upgrade("0.2.7", "1.0.0"));
+        assert!(is_major_upgrade("1.4.2", "2.0.0"));
+
+        let mut cfg = StoreSettings {
+            registry_url: "https://example.com/custom-registry.json".to_string(),
+            mirror_prefix: String::new(),
+            sources: Vec::new(),
+        };
+        assert!(cfg.normalize());
+        assert_eq!(cfg.sources.len(), 2);
+        assert!(cfg.sources[0].builtin);
+        assert_eq!(cfg.sources[1].url, "https://example.com/custom-registry.json");
+        assert!(cfg.add_custom_source("团队源", "https://team.local/registry.json").is_ok());
+        assert!(cfg.add_custom_source("重复", "https://team.local/registry.json").is_err());
+        assert_eq!(cfg.sources.len(), 3);
+        // Official builtin cannot be removed
+        assert!(!cfg.remove_source("official"));
     }
 }

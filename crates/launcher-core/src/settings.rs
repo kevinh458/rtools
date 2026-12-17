@@ -189,7 +189,7 @@ impl WindowPlaceMode {
     }
 }
 
-/// A user-configured custom local file/executable launch entry (uTools "本地启动").
+/// A user-configured custom local file/executable launch entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalLaunchItem {
     pub id: String,
@@ -315,7 +315,7 @@ pub fn default_super_panel_items() -> Vec<SuperPanelItem> {
     ]
 }
 
-/// Super Panel configuration (mirroring uTools Super Panel settings).
+/// Super Panel configuration and pinned actions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuperPanelConfig {
     #[serde(default)]
@@ -358,7 +358,7 @@ impl Default for SuperPanelConfig {
     }
 }
 
-/// Per-plugin runtime behavior preferences (mirroring uTools plugin settings popup).
+/// Per-plugin runtime behavior preferences.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct PluginBehaviorConfig {
     #[serde(default)]
@@ -371,7 +371,7 @@ pub struct PluginBehaviorConfig {
     pub allow_push_search: bool,
 }
 
-/// Complete RTools user preferences (mirroring uTools Settings / Personal Center),
+/// Complete RTools user preferences,
 /// persisted inside `PluginDb::new("rtools-core")` so it automatically participates in cloud sync.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -407,7 +407,7 @@ pub struct AppSettings {
     /// Optional remembered window top-left position `(x, y)`.
     #[serde(default)]
     pub last_window_pos: Option<(i32, i32)>,
-    /// Whether custom local file launch is enabled (uTools "本地启动").
+    /// Whether custom local file launch is enabled.
     #[serde(default = "default_true")]
     pub local_launch_enabled: bool,
     /// User-added custom executables / shortcuts / files for instant launch.
@@ -425,6 +425,9 @@ pub struct AppSettings {
     /// Per-plugin runtime behavior settings (detach, kill on exit, auto-start, push to search).
     #[serde(default)]
     pub plugin_configs: BTreeMap<String, PluginBehaviorConfig>,
+    /// Items pinned to the launcher home search grid (e.g. `"app:<id>"` or `"plugin:<id>"`).
+    #[serde(default)]
+    pub pinned_items: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -467,6 +470,7 @@ impl Default for AppSettings {
             float_ball_pos: None,
             super_panel: SuperPanelConfig::default(),
             plugin_configs: BTreeMap::new(),
+            pinned_items: Vec::new(),
         }
     }
 }
@@ -502,6 +506,21 @@ impl AppSettings {
 
     pub fn plugin_config_mut(&mut self, id: &str) -> &mut PluginBehaviorConfig {
         self.plugin_configs.entry(id.to_string()).or_default()
+    }
+
+    pub fn is_pinned(&self, key: &str) -> bool {
+        self.pinned_items.iter().any(|k| k == key)
+    }
+
+    /// Toggles pin state for `key` and returns the new pinned state (`true` = pinned).
+    pub fn toggle_pin(&mut self, key: &str) -> bool {
+        if let Some(pos) = self.pinned_items.iter().position(|k| k == key) {
+            self.pinned_items.remove(pos);
+            false
+        } else {
+            self.pinned_items.push(key.to_string());
+            true
+        }
     }
 }
 

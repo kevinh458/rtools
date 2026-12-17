@@ -342,7 +342,7 @@ pub fn get_plugin_bitmap_for(
         return bmp.clone();
     }
 
-    // 1. Try custom PNG icon inside the installed plugin directory (uTools `logo.png` style)
+    // 1. Try custom PNG icon inside the installed plugin directory (`logo.png`)
     let mut loaded_custom: Option<Bitmap> = None;
     if let Some(dir) = plugin_dir {
         let mut candidates: Vec<std::path::PathBuf> = Vec::new();
@@ -380,7 +380,7 @@ pub fn get_plugin_bitmap_for(
         "rescan" => Bitmap::from_rgba(64, 64, render_refresh_icon(64)).unwrap(),
         "settings" => Bitmap::from_rgba(64, 64, render_settings_gear_icon(64)).unwrap(),
         "local-launch" => Bitmap::from_rgba(64, 64, render_rocket_icon(64)).unwrap(),
-        // Super Panel built-in action icons (matching uTools palette)
+        // Super Panel built-in action icons
         "sp:show_desktop" => Bitmap::from_rgba(64, 64, render_sp_desktop_icon(64)).unwrap(),
         "sp:lock_screen" => Bitmap::from_rgba(64, 64, render_sp_lock_icon(64)).unwrap(),
         "sp:calculator" => Bitmap::from_rgba(64, 64, render_sp_calc_icon(64)).unwrap(),
@@ -444,52 +444,166 @@ where
     out
 }
 
-/// Bold sculpted two-tone "R" + dynamic speed slash on transparent canvas (90%+ fill).
+/// Sculptural multi-ribbon geometric **R** brand mark on a transparent canvas (`>=88%` fill, 4x4 SSAA).
+/// Designed with folded indigo-cobalt-cyan ribbon depth and optical curve weighting for crisp legibility from 16px to 256px.
 pub fn render_rtools_rgba(size: u32) -> Vec<u8> {
-    sample_icon(size, |nx, ny| {
-        // Bold geometric 'R' filling [0.10..0.90] x [0.06..0.94]
-        let in_stem = in_rrect(nx, ny, 0.12, 0.07, 0.22, 0.86, 0.06);
-        let in_top_bar = in_rrect(nx, ny, 0.12, 0.07, 0.48, 0.19, 0.06);
-        let in_mid_bar = in_rrect(nx, ny, 0.12, 0.43, 0.46, 0.17, 0.05);
+    let s = size as f32;
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    let aa_eps = 0.75 / s.max(16.0);
 
-        // Thick circular bowl for the right side of 'R'
-        let bdx = nx - 0.55;
-        let bdy = ny - 0.335;
-        let bdist = (bdx * bdx + bdy * bdy).sqrt();
-        let in_bowl = nx >= 0.52 && (0.095..=0.265).contains(&bdist);
+    for y in 0..size {
+        for x in 0..size {
+            let mut r_acc = 0.0f32;
+            let mut g_acc = 0.0f32;
+            let mut b_acc = 0.0f32;
+            let mut a_acc = 0.0f32;
 
-        // Sculpted angled lightning leg
-        let leg_cx = 0.48 + (ny - 0.52) * 0.90;
-        let in_leg = (0.52..=0.93).contains(&ny) && (nx - leg_cx).abs() <= 0.115;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let nx = (x as f32 + (sx as f32 + 0.5) * 0.25) / s;
+                    let ny = (y as f32 + (sy as f32 + 0.5) * 0.25) / s;
+                    let (cr, cg, cb, ca) = shade_rtools_mark(nx, ny, aa_eps);
+                    if ca > 0.0 {
+                        r_acc += cr * ca;
+                        g_acc += cg * ca;
+                        b_acc += cb * ca;
+                        a_acc += ca;
+                    }
+                }
+            }
 
-        // Sharp cyan speed accent chevron tucked under the bowl
-        let accent_cx = 0.80 - (ny - 0.09) * 0.35;
-        let in_accent = (0.07..=0.21).contains(&ny) && (nx - accent_cx).abs() <= 0.065;
-
-        if in_leg && ny > 0.57 {
-            // Vivid sky-cyan accent on the dynamic leg
-            let t = ((ny - 0.57) / 0.36).clamp(0.0, 1.0);
-            Some((
-                14.0 + 42.0 * t,
-                165.0 + 55.0 * t,
-                233.0 + 20.0 * t,
-                1.0,
-            ))
-        } else if in_stem || in_top_bar || in_mid_bar || in_bowl || in_leg {
-            // Rich electric blue vertical gradient
-            let t = ny.clamp(0.0, 1.0);
-            Some((
-                59.0 - 22.0 * t,
-                130.0 - 31.0 * t,
-                246.0 - 11.0 * t,
-                1.0,
-            ))
-        } else if in_accent {
-            Some((56.0, 189.0, 248.0, 1.0))
-        } else {
-            None
+            let idx = ((y * size + x) * 4) as usize;
+            if a_acc > 0.001 {
+                out[idx] = (r_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                out[idx + 1] = (g_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                out[idx + 2] = (b_acc / a_acc).round().clamp(0.0, 255.0) as u8;
+                out[idx + 3] = ((a_acc / 16.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
         }
-    })
+    }
+    out
+}
+
+#[inline]
+fn sd_rbox_asym(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r_left: f32, r_right: f32) -> f32 {
+    let r = if px >= cx { r_right } else { r_left };
+    let qx = (px - cx).abs() - hx + r;
+    let qy = (py - cy).abs() - hy + r;
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+#[inline]
+fn sd_kick_leg(px: f32, py: f32) -> f32 {
+    // Crisp beveled parallelogram ribbon launching from waist (0.45, 0.50) to foot (0.81, 0.935)
+    let slope = 0.78;
+    let cx = 0.455 + (py - 0.50) * slope;
+    let norm = (1.0 + slope * slope).sqrt();
+    let d_side = ((px - cx).abs() / norm) - 0.102;
+    let d_top = 0.495 - py;
+    let d_bot = py - 0.935;
+    let d_vert = d_top.max(d_bot);
+    // Smooth corner rounding (radius 0.038)
+    let r = 0.038;
+    let ox = d_side + r;
+    let oy = d_vert + r;
+    ox.max(0.0).hypot(oy.max(0.0)) + ox.max(oy).min(0.0) - r
+}
+
+#[inline]
+fn smoothstep_edge(dist: f32, eps: f32) -> f32 {
+    let t = ((eps - dist) / (2.0 * eps)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[inline]
+fn alpha_over(dst: (f32, f32, f32, f32), src: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let sa = src.3;
+    if sa <= 0.0001 {
+        return dst;
+    }
+    let out_a = sa + dst.3 * (1.0 - sa);
+    if out_a <= 0.0001 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let out_r = (src.0 * sa + dst.0 * dst.3 * (1.0 - sa)) / out_a;
+    let out_g = (src.1 * sa + dst.1 * dst.3 * (1.0 - sa)) / out_a;
+    let out_b = (src.2 * sa + dst.2 * dst.3 * (1.0 - sa)) / out_a;
+    (out_r, out_g, out_b, out_a)
+}
+
+fn shade_rtools_mark(nx: f32, ny: f32, aa_eps: f32) -> (f32, f32, f32, f32) {
+    let mut col = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+
+    // 1. Back layer: Kinetic cyan-emerald speed leg emerging from under the waist
+    let d_leg = sd_kick_leg(nx, ny);
+    let a_leg = smoothstep_edge(d_leg, aa_eps);
+    if a_leg > 0.001 {
+        let t = ((ny - 0.50) / 0.44).clamp(0.0, 1.0);
+        // Luminous sky-cyan -> vibrant teal-emerald gradient
+        let mut r = 14.0 + 38.0 * t;
+        let mut g = 165.0 + 58.0 * t;
+        let mut b = 233.0 - 28.0 * t;
+        // Soft ambient occlusion shadow cast under the upper ribbon waist
+        let shadow = (1.0 - ((ny - 0.54) / 0.13).clamp(0.0, 1.0)) * 0.34;
+        r *= 1.0 - shadow;
+        g *= 1.0 - shadow;
+        b *= 1.0 - shadow;
+        // Subtle crisp bevel highlight near right leading edge
+        let edge_glow = ((-d_leg) / 0.035).clamp(0.0, 1.0);
+        let rim = (1.0 - edge_glow) * 0.18 * (1.0 - shadow);
+        r += (255.0 - r) * rim;
+        g += (255.0 - g) * rim;
+        b += (255.0 - b) * rim;
+        col = alpha_over(col, (r, g, b, a_leg));
+    }
+
+    // 2. Middle layer: Sculpted deep indigo-cobalt left vertical pillar
+    let d_spine = sd_rbox_asym(nx, ny, 0.225, 0.50, 0.115, 0.435, 0.068, 0.048);
+    let a_spine = smoothstep_edge(d_spine, aa_eps);
+    if a_spine > 0.001 {
+        let t = ((ny - 0.065) / 0.87).clamp(0.0, 1.0);
+        // Deep indigo (#4338CA) -> cobalt blue (#1D4ED8)
+        let mut r = 79.0 - 46.0 * t;
+        let mut g = 70.0 + 22.0 * t;
+        let mut b = 229.0 - 10.0 * t;
+        // Subtle cool specular strip along left ridge for 3D depth
+        let ridge = (1.0 - ((nx - 0.145).abs() / 0.065).clamp(0.0, 1.0)).powi(2) * 0.22;
+        r += (180.0 - r) * ridge;
+        g += (210.0 - g) * ridge;
+        b += (255.0 - b) * ridge;
+        col = alpha_over(col, (r, g, b, a_spine));
+    }
+
+    // 3. Top layer: Sweeping upper D-ribbon arch with optical curve weight & crease shadow
+    let d_outer = sd_rbox_asym(nx, ny, 0.535, 0.325, 0.345, 0.260, 0.068, 0.260);
+    let d_inner = sd_rbox_asym(nx, ny, 0.515, 0.325, 0.175, 0.090, 0.032, 0.090);
+    // Clip cleanly against left pillar edge so top-left corner aligns seamlessly
+    let d_loop = d_outer.max(-d_inner).max(0.11 - nx);
+    let a_loop = smoothstep_edge(d_loop, aa_eps);
+    if a_loop > 0.001 {
+        let tx = ((nx - 0.11) / 0.77).clamp(0.0, 1.0);
+        let ty = ((ny - 0.065) / 0.52).clamp(0.0, 1.0);
+        // Vivid electric sapphire (#3B82F6) sweeping to luminous sky (#38BDF8) on outer arch
+        let mut r = 59.0 - 10.0 * tx + 18.0 * (1.0 - ty);
+        let mut g = 115.0 + 78.0 * tx - 18.0 * ty;
+        let mut b = 246.0 + 6.0 * tx;
+        // Subtle fold shadow where ribbon wraps into the spine on the bottom-left waist
+        if ny > 0.40 && nx < 0.38 {
+            let fold = ((0.38 - nx) / 0.22).clamp(0.0, 1.0) * ((ny - 0.40) / 0.18).clamp(0.0, 1.0);
+            let dim = fold * 0.24;
+            r *= 1.0 - dim;
+            g *= 1.0 - dim;
+            b *= 1.0 - dim;
+        }
+        // Soft top-arch sheen
+        let top_sheen = (1.0 - (ty / 0.28).clamp(0.0, 1.0)) * (0.20 + 0.16 * tx);
+        r += (235.0 - r) * top_sheen;
+        g += (248.0 - g) * top_sheen;
+        b += (255.0 - b) * top_sheen;
+        col = alpha_over(col, (r, g, b, a_loop));
+    }
+
+    col
 }
 
 /// Remote Desktop (RemoteLI) — crisp desktop monitor with metallic stand & green RDP badge.

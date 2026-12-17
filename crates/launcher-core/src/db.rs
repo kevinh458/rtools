@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Standard uTools-compatible document stored in `PluginDb`.
+/// Standard revisioned document stored in `PluginDb`.
 /// Designed with `_id`, `_rev`, `updated_at`, and `_deleted` tombstones so future
 /// cloud synchronization (WebDAV / S3 / Cloudflare R2 / CouchDB-like sync) works
 /// out of the box with incremental delta push/pull and conflict resolution.
@@ -149,7 +149,7 @@ pub fn namespace_file_path(namespace: &str) -> PathBuf {
     db_root_dir().join(format!("{safe}.json"))
 }
 
-/// Returns `%LOCALAPPDATA%\RTools\local_data\<namespace>` (equivalent to `utools.getPluginLocalDataPath()`).
+/// Returns `%LOCALAPPDATA%\RTools\local_data\<namespace>` for non-synced plugin data.
 /// Large caches, recordings, and non-synced artifacts belong here.
 pub fn plugin_local_data_dir(namespace: &str) -> PathBuf {
     let safe = sanitize_namespace(namespace);
@@ -158,10 +158,10 @@ pub fn plugin_local_data_dir(namespace: &str) -> PathBuf {
     dir
 }
 
-/// Scoped uTools-style document & KV database for a plugin or host module.
+/// Scoped document & KV database for a plugin or host module.
 ///
-/// Mirrors both `utools.db` (`put`, `get`, `remove`, `all_docs`, `bulk_docs`)
-/// and `utools.dbStorage` (`set_item`, `get_item`, `remove_item`).
+/// Provides both document CRUD (`put`, `get`, `remove`, `all_docs`, `bulk_docs`)
+/// and typed KV helpers (`set_item`, `get_item`, `remove_item`).
 #[derive(Debug, Clone)]
 pub struct PluginDb {
     namespace: String,
@@ -178,12 +178,12 @@ impl PluginDb {
         &self.namespace
     }
 
-    /// Equivalent to `utools.getPluginLocalDataPath()`.
+    /// Returns the plugin-scoped non-synced local data directory.
     pub fn local_data_dir(&self) -> PathBuf {
         plugin_local_data_dir(&self.namespace)
     }
 
-    /// Equivalent to `utools.db.put(doc)`.
+    /// Inserts or updates a document in this namespace.
     /// If `expected_rev` is `Some(rev)`, performs optimistic concurrency check against the existing revision.
     pub fn put(&self, id: &str, data: Value, expected_rev: Option<&str>) -> DbPutResult {
         let id = id.trim();
@@ -253,14 +253,14 @@ impl PluginDb {
         }
     }
 
-    /// Equivalent to `utools.db.get(id)`. Returns `None` if missing or soft-deleted.
+    /// Fetches a document by `id`. Returns `None` if missing or soft-deleted.
     pub fn get(&self, id: &str) -> Option<DbDoc> {
         let mut cache = db_cache().lock().ok()?;
         let ns = load_namespace_locked(&mut cache, &self.namespace);
         ns.docs.get(id).filter(|d| !d.deleted).cloned()
     }
 
-    /// Equivalent to `utools.db.remove(id)`. Marks the doc with `_deleted = true` for cloud sync.
+    /// Soft-deletes a document by `id`, marking `_deleted = true` for cloud sync.
     pub fn remove(&self, id: &str) -> DbPutResult {
         let Ok(mut cache) = db_cache().lock() else {
             return DbPutResult {
@@ -306,7 +306,7 @@ impl PluginDb {
         }
     }
 
-    /// Equivalent to `utools.db.allDocs(prefix)`.
+    /// Lists all active documents matching an optional ID prefix.
     pub fn all_docs(&self, prefix: Option<&str>) -> Vec<DbDoc> {
         let Ok(mut cache) = db_cache().lock() else {
             return Vec::new();
@@ -320,7 +320,7 @@ impl PluginDb {
             .collect()
     }
 
-    /// Equivalent to `utools.db.allDocs(keys)`.
+    /// Fetches multiple active documents matching the provided IDs.
     pub fn docs_by_ids(&self, ids: &[&str]) -> Vec<DbDoc> {
         let Ok(mut cache) = db_cache().lock() else {
             return Vec::new();
@@ -333,16 +333,16 @@ impl PluginDb {
             .collect()
     }
 
-    /// Equivalent to `utools.db.bulkDocs(docs)`.
+    /// Inserts or updates a batch of documents in one write.
     pub fn bulk_docs(&self, docs: Vec<(String, Value, Option<String>)>) -> Vec<DbPutResult> {
         docs.into_iter()
             .map(|(id, val, rev)| self.put(&id, val, rev.as_deref()))
             .collect()
     }
 
-    // --- High-level `utools.dbStorage` API ---
+    // --- High-level typed KV storage API ---
 
-    /// Equivalent to `utools.dbStorage.setItem(key, value)`.
+    /// Serializes and stores a typed value under `key`.
     pub fn set_item<T: Serialize>(&self, key: &str, value: &T) -> Result<(), String> {
         let val = serde_json::to_value(value).map_err(|e| e.to_string())?;
         let res = self.put(key, val, None);
@@ -353,13 +353,13 @@ impl PluginDb {
         }
     }
 
-    /// Equivalent to `utools.dbStorage.getItem(key)`.
+    /// Reads and deserializes a typed value stored under `key`.
     pub fn get_item<T: DeserializeOwned>(&self, key: &str) -> Option<T> {
         let doc = self.get(key)?;
         serde_json::from_value(doc.data).ok()
     }
 
-    /// Equivalent to `utools.dbStorage.removeItem(key)`.
+    /// Removes the typed value stored under `key`.
     pub fn remove_item(&self, key: &str) -> bool {
         self.remove(key).ok
     }
