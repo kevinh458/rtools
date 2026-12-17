@@ -46,7 +46,8 @@ enum GridAction {
         id: String,
         name: String,
         initial_query: String,
-        badge_tag: Option<&'static str>,
+        feature_code: Option<String>,
+        badge_tag: Option<String>,
     },
     App(AppEntry),
     OpenStore,
@@ -485,7 +486,12 @@ impl RToolsApp {
         self.registered_hotkey = self.settings.hotkey;
     }
 
-    fn open_dynamic_plugin(&mut self, idx: usize, initial_query: &str) {
+    fn open_dynamic_plugin(
+        &mut self,
+        idx: usize,
+        initial_query: &str,
+        feature_code: Option<&str>,
+    ) {
         let Some(dp) = self.dynamic_plugins.get(idx).cloned() else {
             return;
         };
@@ -499,6 +505,7 @@ impl RToolsApp {
         if dp.manifest.is_window_mode() {
             match dp.launch_window(
                 initial_query,
+                feature_code,
                 self.last_known_pos,
                 self.appearance_env_str(),
                 self.accent_env_str(),
@@ -688,7 +695,7 @@ impl RToolsApp {
                 && self.settings.plugin_config(&dp.manifest.id).auto_start_with_app
                 && dp.manifest.is_window_mode()
             {
-                let _ = dp.launch_window("", None, appearance, accent);
+                let _ = dp.launch_window("", None, None, appearance, accent);
             }
         }
 
@@ -877,6 +884,7 @@ impl RToolsApp {
                             id: dp.manifest.id.clone(),
                             name: dp.manifest.name.clone(),
                             initial_query: String::new(),
+                            feature_code: None,
                             badge_tag: None,
                         },
                     ));
@@ -895,6 +903,7 @@ impl RToolsApp {
                     id: dp.manifest.id.clone(),
                     name: dp.manifest.name.clone(),
                     initial_query: String::new(),
+                    feature_code: None,
                     badge_tag: None,
                 });
             }
@@ -959,7 +968,11 @@ impl RToolsApp {
                 if !q.is_empty() {
                     if let Some(ks) = filter_kw_score {
                         matched_plugin_ids.push(dp.manifest.id.clone());
-                        let tag = content_best.and_then(|(_, t)| t);
+                        let tag = content_best.and_then(|(_, t)| t.map(str::to_string));
+                        let fcode = dp
+                            .manifest
+                            .match_feature_cmd(q)
+                            .map(|(_, f)| f.code.clone());
                         primary_scored.push((
                             ks + usage_boost + 90,
                             GridAction::DynamicPlugin {
@@ -967,6 +980,7 @@ impl RToolsApp {
                                 id: dp.manifest.id.clone(),
                                 name: dp.manifest.name.clone(),
                                 initial_query: clip.to_string(),
+                                feature_code: fcode,
                                 badge_tag: tag,
                             },
                         ));
@@ -980,7 +994,8 @@ impl RToolsApp {
                             id: dp.manifest.id.clone(),
                             name: dp.manifest.name.clone(),
                             initial_query: clip.to_string(),
-                            badge_tag: tag,
+                            feature_code: None,
+                            badge_tag: tag.map(str::to_string),
                         },
                     ));
                 } else if has_over_fallback {
@@ -989,11 +1004,13 @@ impl RToolsApp {
                         id: dp.manifest.id.clone(),
                         name: dp.manifest.name.clone(),
                         initial_query: clip.to_string(),
-                        badge_tag: Some("搜全盘"),
+                        feature_code: None,
+                        badge_tag: Some("搜全盘".to_string()),
                     });
                 }
             } else {
                 // Normal typed/pasted query mode
+                let feat_hit = dp.manifest.match_feature_cmd(q);
                 if let Some((cs, tag)) = content_best
                     && cs >= filter_kw_score.unwrap_or(0)
                 {
@@ -1005,7 +1022,26 @@ impl RToolsApp {
                             id: dp.manifest.id.clone(),
                             name: dp.manifest.name.clone(),
                             initial_query: q.to_string(),
-                            badge_tag: tag,
+                            feature_code: None,
+                            badge_tag: tag.map(str::to_string),
+                        },
+                    ));
+                } else if let Some((fs, feat)) = feat_hit {
+                    matched_plugin_ids.push(dp.manifest.id.clone());
+                    let short_tag = if feat.explain.trim().is_empty() {
+                        None
+                    } else {
+                        Some(truncate_chars(feat.explain.trim(), 6))
+                    };
+                    primary_scored.push((
+                        fs + usage_boost + 85,
+                        GridAction::DynamicPlugin {
+                            index: i,
+                            id: dp.manifest.id.clone(),
+                            name: dp.manifest.name.clone(),
+                            initial_query: String::new(),
+                            feature_code: Some(feat.code.clone()),
+                            badge_tag: short_tag,
                         },
                     ));
                 } else if let Some(ks) = filter_kw_score {
@@ -1018,6 +1054,7 @@ impl RToolsApp {
                             id: dp.manifest.id.clone(),
                             name: dp.manifest.name.clone(),
                             initial_query: String::new(),
+                            feature_code: None,
                             badge_tag: None,
                         },
                     ));
@@ -1027,7 +1064,8 @@ impl RToolsApp {
                         id: dp.manifest.id.clone(),
                         name: dp.manifest.name.clone(),
                         initial_query: q.to_string(),
-                        badge_tag: Some("搜全盘"),
+                        feature_code: None,
+                        badge_tag: Some("搜全盘".to_string()),
                     });
                 }
             }
@@ -1180,9 +1218,10 @@ impl RToolsApp {
             GridAction::DynamicPlugin {
                 index,
                 initial_query,
+                feature_code,
                 ..
             } => {
-                self.open_dynamic_plugin(index, &initial_query);
+                self.open_dynamic_plugin(index, &initial_query, feature_code.as_deref());
             }
             GridAction::App(entry) => {
                 self.app_index.record_launch(&entry.id);
@@ -1564,7 +1603,7 @@ impl RToolsApp {
             self.batch_install_plugins(act.batch_update, "更新", waker.clone());
         }
         if let Some((idx, init_q)) = act.open_dynamic {
-            self.open_dynamic_plugin(idx, &init_q);
+            self.open_dynamic_plugin(idx, &init_q, None);
             return;
         }
         if act.open_settings {
@@ -1804,7 +1843,7 @@ impl App for RToolsApp {
                 .iter()
                 .position(|d| d.manifest.id == pid)
         {
-            self.open_dynamic_plugin(idx, "");
+            self.open_dynamic_plugin(idx, "", None);
             if matches!(self.mode, ViewMode::DynamicPlugin(_)) {
                 self.want_show_main_from_panel = true;
             }
@@ -2825,7 +2864,7 @@ impl App for RToolsApp {
                             self.mode = ViewMode::Store;
                         }
                         if let Some(i) = act.open_dynamic {
-                            self.open_dynamic_plugin(i, "");
+                            self.open_dynamic_plugin(i, "", None);
                         }
                         if let Some(m) = act.toast {
                             self.show_toast(m);

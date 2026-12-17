@@ -18,6 +18,8 @@ pub enum ContentMatcher {
     IpOrHostPort,
     /// Matches hosts mapping lines (e.g. `127.0.0.1 api.local`).
     HostsRule,
+    /// Matches local ebook file paths (`.txt`, `.epub`, `.mobi`, `.azw`, `.prc`).
+    EbookFile,
     /// Matches any non-empty text as a lower-priority fallback (uTools `over` cmd).
     OverFallback,
 }
@@ -29,6 +31,7 @@ impl ContentMatcher {
             "json" | "json_payload" => Some(Self::JsonPayload),
             "ip" | "ip_or_host_port" | "rdp" => Some(Self::IpOrHostPort),
             "hosts" | "hosts_rule" => Some(Self::HostsRule),
+            "ebook" | "ebook_file" | "book" => Some(Self::EbookFile),
             "over" | "over_fallback" => Some(Self::OverFallback),
             _ => None,
         }
@@ -40,6 +43,7 @@ impl ContentMatcher {
             Self::JsonPayload => Some("JSON"),
             Self::IpOrHostPort => Some("RDP"),
             Self::HostsRule => Some("Hosts"),
+            Self::EbookFile => Some("电子书"),
             Self::OverFallback => Some("搜全盘"),
         }
     }
@@ -99,6 +103,34 @@ impl ContentMatcher {
                     return Some(970);
                 }
                 None
+            }
+            ContentMatcher::EbookFile => {
+                let first_line = s.lines().next().unwrap_or(s).trim();
+                let candidate = first_line.trim_matches('"').trim_matches('\'').trim();
+                if candidate.is_empty() {
+                    return None;
+                }
+                let lower = candidate.to_ascii_lowercase();
+                let is_ebook_ext = [".txt", ".epub", ".mobi", ".azw", ".prc"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext));
+                if !is_ebook_ext {
+                    return None;
+                }
+                let path = std::path::Path::new(candidate);
+                if path.is_file() {
+                    return Some(1060);
+                }
+                let looks_like_path = (candidate.len() >= 3
+                    && candidate.as_bytes()[1] == b':'
+                    && (candidate.as_bytes()[2] == b'\\' || candidate.as_bytes()[2] == b'/'))
+                    || candidate.starts_with("\\\\")
+                    || candidate.starts_with('/');
+                if looks_like_path {
+                    Some(920)
+                } else {
+                    None
+                }
             }
             ContentMatcher::OverFallback => {
                 if s.chars().count() >= 1 {
@@ -351,6 +383,39 @@ impl DynamicPluginManifest {
         }
         out
     }
+
+    /// Matches a typed query against individual `features[].cmds` so multi-feature plugins
+    /// receive the exact matched `feature.code` (e.g. `secret-reader-next-page`, `toggle-show-fish-book`).
+    pub fn match_feature_cmd(&self, query: &str) -> Option<(i32, &DynamicFeatureSpec)> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() || self.features.len() <= 1 {
+            return None;
+        }
+        let mut best: Option<(i32, &DynamicFeatureSpec)> = None;
+        for (idx, feat) in self.features.iter().enumerate() {
+            // Skip primary feature[0] unless it has an exact cmd match, so generic plugin keywords
+            // stay clean while secondary action commands dispatch their exact feature code.
+            for cmd in &feat.cmds {
+                let cl = cmd.trim().to_ascii_lowercase();
+                if cl.is_empty() {
+                    continue;
+                }
+                let score = if cl == q {
+                    1120
+                } else if idx > 0 && q.chars().count() >= 3 && cl.starts_with(&q) {
+                    940
+                } else if idx > 0 && q.chars().count() >= 4 && cl.contains(&q) {
+                    820
+                } else {
+                    continue;
+                };
+                if best.is_none_or(|(b, _)| score > b) {
+                    best = Some((score, feat));
+                }
+            }
+        }
+        best
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,11 +503,13 @@ impl InstalledDynamicPlugin {
         })
     }
 
-    /// Spawns a standalone GUI plugin (`mode == "window"`), passing initial payload, window
-    /// position, and theme preferences via environment variables and a temporary handoff file.
+    /// Spawns a standalone GUI plugin (`mode == "window"`), passing initial payload, optional
+    /// matched `feature_code`, window position, and theme preferences via environment variables
+    /// and a temporary handoff file.
     pub fn launch_window(
         &self,
         payload: &str,
+        feature_code: Option<&str>,
         pos: Option<(f32, f32)>,
         appearance: &str,
         accent: &str,
@@ -470,6 +537,11 @@ impl InstalledDynamicPlugin {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
+        if let Some(fc) = feature_code
+            && !fc.trim().is_empty()
+        {
+            cmd.env("RTOOLS_FEATURE_CODE", fc.trim());
+        }
         if let Some(ref pf) = payload_file {
             cmd.env("RTOOLS_PAYLOAD_FILE", pf);
         }
@@ -533,5 +605,59 @@ impl InstalledDynamicPlugin {
         }
 
         Ok(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ebook_file_matcher_detects_local_paths() {
+        assert_eq!(
+            ContentMatcher::from_name("ebook_file"),
+            Some(ContentMatcher::EbookFile)
+        );
+        assert!(ContentMatcher::EbookFile.match_score(r"D:\books\novel.txt").is_some());
+        assert!(ContentMatcher::EbookFile.match_score(r#""C:\Users\me\book.epub""#).is_some());
+        assert!(ContentMatcher::EbookFile.match_score(r"E:\read\story.MOBI").is_some());
+        assert!(ContentMatcher::EbookFile.match_score("hello.txt").is_none());
+        assert!(ContentMatcher::EbookFile.match_score(r"D:\books\photo.png").is_none());
+    }
+
+    #[test]
+    fn feature_cmd_matcher_dispatches_exact_secondary_code() {
+        let m = DynamicPluginManifest {
+            id: "secret-reader".into(),
+            name: "摸鱼阅读".into(),
+            version: "1.0.0".into(),
+            description: String::new(),
+            author: String::new(),
+            badge: String::new(),
+            icon: String::new(),
+            mode: "window".into(),
+            min_rtools: String::new(),
+            panel_protocol: None,
+            permissions: vec![],
+            keywords: vec!["摸鱼阅读".into()],
+            matchers: vec![],
+            features: vec![
+                DynamicFeatureSpec {
+                    code: "secret_reader".into(),
+                    explain: "打开书架".into(),
+                    cmds: vec!["摸鱼阅读".into()],
+                },
+                DynamicFeatureSpec {
+                    code: "toggle-show-fish-book".into(),
+                    explain: "隐藏/显示阅读器".into(),
+                    cmds: vec!["toggle-show-fish-book".into(), "摸鱼老板键".into()],
+                },
+            ],
+            entry: "secret-reader.exe".into(),
+        };
+        let hit = m.match_feature_cmd("toggle-show-fish-book").unwrap();
+        assert_eq!(hit.1.code, "toggle-show-fish-book");
+        let hit2 = m.match_feature_cmd("摸鱼老板").unwrap();
+        assert_eq!(hit2.1.code, "toggle-show-fish-book");
     }
 }

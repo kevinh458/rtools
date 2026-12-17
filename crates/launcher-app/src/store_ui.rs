@@ -1171,6 +1171,10 @@ fn describe_matcher(raw: &str) -> (&'static str, &'static str) {
             "Hosts 映射规则",
             "识别形如 127.0.0.1 api.local 的 Hosts 规则条目并快速管理",
         ),
+        Some(ContentMatcher::EbookFile) => (
+            "本地电子书文件识别",
+            "复制或输入本地 .txt / .epub / .mobi 电子书路径时自动推荐并一键导入阅读",
+        ),
         Some(ContentMatcher::OverFallback) => (
             "任意文本回退检索",
             "当主搜索框输入任意非空关键词时，作为兜底检索入口快速搜全盘",

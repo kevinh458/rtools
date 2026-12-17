@@ -375,6 +375,7 @@ pub fn get_plugin_bitmap_for(
         "hosts-switcher" => Bitmap::from_rgba(64, 64, render_hosts_globe_icon(64)).unwrap(),
         "kill-process" => Bitmap::from_rgba(64, 64, render_kill_process_icon(64)).unwrap(),
         "demo-uuid-gen" => Bitmap::from_rgba(64, 64, render_uuid_gen_icon(64)).unwrap(),
+        "secret-reader" => Bitmap::from_rgba(64, 64, render_secret_reader_icon(64)).unwrap(),
         "store" => Bitmap::from_rgba(64, 64, render_store_cube_icon(64)).unwrap(),
         "rescan" => Bitmap::from_rgba(64, 64, render_refresh_icon(64)).unwrap(),
         "settings" => Bitmap::from_rgba(64, 64, render_settings_gear_icon(64)).unwrap(),
@@ -741,6 +742,59 @@ fn render_uuid_gen_icon(size: u32) -> Vec<u8> {
             let t = ((nx + ny) * 0.5).clamp(0.0, 1.0);
             Some((20.0 + 42.0 * t, 184.0 - 52.0 * t, 166.0 + 78.0 * t, 1.0))
         }
+    })
+}
+
+/// Secret Reader (摸鱼阅读) — sleek open book with deep teal cover, crisp pages & amber bookmark.
+fn render_secret_reader_icon(size: u32) -> Vec<u8> {
+    sample_icon(size, |nx, ny| {
+        // Amber stealth bookmark ribbon sticking out at top-right page
+        let in_ribbon = (0.64..=0.77).contains(&nx)
+            && ny >= 0.08
+            && ny <= 0.44
+            && !(ny > 0.35 && ((nx - 0.705).abs() < (ny - 0.35) * 0.75));
+        if in_ribbon {
+            let t = ny.clamp(0.0, 1.0);
+            return Some((251.0 - 16.0 * t, 191.0 - 46.0 * t, 36.0 - 14.0 * t, 1.0));
+        }
+
+        // Open book outer cover (left & right wings)
+        let left_cover = in_rrect(nx, ny, 0.06, 0.17, 0.43, 0.69, 0.08);
+        let right_cover = in_rrect(nx, ny, 0.51, 0.17, 0.43, 0.69, 0.08);
+        let spine = in_rrect(nx, ny, 0.45, 0.21, 0.10, 0.65, 0.04);
+
+        // Crisp inner pages
+        let left_page = in_rrect(nx, ny, 0.11, 0.22, 0.36, 0.57, 0.04);
+        let right_page = in_rrect(nx, ny, 0.53, 0.22, 0.36, 0.57, 0.04);
+
+        if left_page || right_page {
+            // Subtle text lines on pages
+            let in_left_lines = left_page
+                && (0.16..=0.41).contains(&nx)
+                && ((0.33..=0.37).contains(&ny)
+                    || (0.45..=0.49).contains(&ny)
+                    || (0.57..=0.61).contains(&ny)
+                    || ((0.16..=0.33).contains(&nx) && (0.68..=0.72).contains(&ny)));
+            let in_right_lines = right_page
+                && (0.59..=0.84).contains(&nx)
+                && ((0.48..=0.52).contains(&ny)
+                    || (0.59..=0.63).contains(&ny)
+                    || ((0.59..=0.77).contains(&nx) && (0.69..=0.73).contains(&ny)));
+            if in_left_lines || in_right_lines {
+                return Some((100.0, 116.0, 139.0, 1.0));
+            }
+            let shade = if left_page { 248.0 } else { 241.0 };
+            return Some((shade, shade + 2.0, 252.0, 1.0));
+        }
+
+        if left_cover || right_cover || spine {
+            let t = ((nx * 0.4 + ny * 0.6)).clamp(0.0, 1.0);
+            if spine && !left_cover && !right_cover {
+                return Some((15.0, 118.0, 110.0, 1.0));
+            }
+            return Some((13.0 + 18.0 * t, 148.0 - 26.0 * t, 136.0 + 30.0 * t, 1.0));
+        }
+        None
     })
 }
 
