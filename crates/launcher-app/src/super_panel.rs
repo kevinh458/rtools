@@ -260,7 +260,6 @@ impl FloatBallState {
                     .children_with_response(|ui| {
                         ui.image(logo).size(30, 30);
                     });
-                ui.tooltip(&resp, "RTools 悬浮球 · 左键呼出搜索 / 拖动移位 / 右键快捷菜单");
 
                 if resp.hovered() {
                     ui.set_cursor(CursorIcon::Pointer);
