@@ -158,7 +158,8 @@ fn to_pinyin_pair(text: &str) -> (String, String) {
 }
 
 /// Tight subsequence matcher requiring compact character spans so random unrelated names
-/// never match short queries.
+/// never match short queries. Evaluates every occurrence of `needle`'s first character
+/// in `haystack` and keeps the highest-scoring compact match.
 fn tight_subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
     let n_chars: Vec<char> = needle.chars().collect();
     if n_chars.len() < 2 {
@@ -169,47 +170,63 @@ fn tight_subsequence_score(haystack: &str, needle: &str) -> Option<i32> {
         return None;
     }
 
-    let mut hi = 0usize;
-    let mut first_pos: Option<usize> = None;
-    let mut last_pos = 0usize;
-    let mut total_gaps = 0usize;
-    let mut consecutive = 0i32;
+    let first_nc = n_chars[0];
+    let max_start = h_chars.len() - n_chars.len();
+    let mut best: Option<i32> = None;
 
-    for (ni, &nc) in n_chars.iter().enumerate() {
-        let mut found = None;
-        while hi < h_chars.len() {
-            if h_chars[hi] == nc {
-                found = Some(hi);
-                hi += 1;
-                break;
-            }
-            hi += 1;
+    for start in 0..=max_start {
+        if h_chars[start] != first_nc {
+            continue;
         }
-        let pos = found?;
-        if let Some(prev) = if ni > 0 { Some(last_pos) } else { None } {
-            let gap = pos.saturating_sub(prev + 1);
+        let mut hi = start + 1;
+        let mut last_pos = start;
+        let mut total_gaps = 0usize;
+        let mut consecutive = 0i32;
+        let mut matched = true;
+
+        for &nc in &n_chars[1..] {
+            let mut found = None;
+            while hi < h_chars.len() {
+                if h_chars[hi] == nc {
+                    found = Some(hi);
+                    hi += 1;
+                    break;
+                }
+                hi += 1;
+            }
+            let Some(pos) = found else {
+                matched = false;
+                break;
+            };
+            let gap = pos.saturating_sub(last_pos + 1);
             if gap == 0 {
                 consecutive += 1;
             }
             // Reject huge jumps across unrelated words
             if gap > 4 {
-                return None;
+                matched = false;
+                break;
             }
             total_gaps += gap;
-        } else {
-            first_pos = Some(pos);
+            last_pos = pos;
         }
-        last_pos = pos;
+
+        if !matched {
+            continue;
+        }
+
+        let span = last_pos - start + 1;
+        // Span must be compact relative to query length
+        if span > n_chars.len() * 2 + 2 || total_gaps > n_chars.len() + 3 {
+            continue;
+        }
+
+        let score = (n_chars.len() as i32 * 14 + consecutive * 10 - total_gaps as i32 * 6)
+            .clamp(1, 90);
+        best = Some(best.map_or(score, |cur| cur.max(score)));
     }
 
-    let span = last_pos - first_pos.unwrap_or(0) + 1;
-    // Span must be compact relative to query length
-    if span > n_chars.len() * 2 + 2 || total_gaps > n_chars.len() + 3 {
-        return None;
-    }
-
-    let score = (n_chars.len() as i32 * 14 + consecutive * 10 - total_gaps as i32 * 6).max(1);
-    Some(score.min(90))
+    best
 }
 
 #[cfg(test)]
@@ -242,5 +259,23 @@ mod tests {
         let calc = SearchTokens::new("计算器", &["calc".into()]);
         assert!(calc.score("jsq").unwrap() >= 900);
         assert!(calc.score("jisuanqi").unwrap() >= 900);
+    }
+
+    #[test]
+    fn tight_subsequence_checks_all_first_char_occurrences() {
+        // First 'a' at index 0 is far from 'c', but later 'a' near 'c' forms a tight subsequence.
+        assert!(
+            tight_subsequence_score("a_very_long_prefix_abc", "ac").is_some(),
+            "should not miss later compact occurrence of first char"
+        );
+        // Should pick the tighter/higher-scoring later match over an earlier gapped match.
+        let best = tight_subsequence_score("axb_ab", "ab").expect("should match");
+        let gapped_only = tight_subsequence_score("axb", "ab").expect("should match");
+        assert!(
+            best > gapped_only,
+            "expected compact later match ({best}) > gapped earlier match ({gapped_only})"
+        );
+        // Still rejects sprawling non-compact sequences.
+        assert!(tight_subsequence_score("a_______b_______c", "abc").is_none());
     }
 }

@@ -6,7 +6,8 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::plugin::{DynamicFeatureSpec, DynamicPluginManifest, InstalledDynamicPlugin};
 use crate::win_util::CREATE_NO_WINDOW;
@@ -438,7 +439,9 @@ fn http_get_with_fallback(
             .set("User-Agent", concat!("RTools/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(per_try_timeout));
         if no_cache {
-            req = req.set("Cache-Control", "no-cache");
+            req = req
+                .set("Cache-Control", "no-cache")
+                .set("Pragma", "no-cache");
         }
         match req.call() {
             Ok(resp) => return Ok(resp),
@@ -705,15 +708,10 @@ where
         format!("{}.exe", entry.id)
     };
     let exe_path = plugin_dir.join(&exe_name);
-    let tmp_path = plugin_dir.join(format!("{exe_name}.tmp"));
+    let tmp_path = plugin_dir.join(format!("{exe_name}.{}.tmp", std::process::id()));
     std::fs::write(&tmp_path, &bytes).map_err(|e| format!("写入插件临时文件失败: {e}"))?;
-    if exe_path.exists() {
-        let _ = std::fs::remove_file(&exe_path);
-    }
-    std::fs::rename(&tmp_path, &exe_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("替换插件二进制失败: {e}")
-    })?;
+    let _ = replace_file_allowing_in_use(&tmp_path, &exe_path)
+        .map_err(|e| format!("替换插件二进制失败: {e}"))?;
 
     // Clean up stale binary from the opposite format when migrating `.exe` <-> `.wasm`.
     let legacy_path = if is_wasm {
@@ -721,8 +719,9 @@ where
     } else {
         plugin_dir.join(format!("{}.wasm", entry.id))
     };
-    if legacy_path.exists() {
-        let _ = std::fs::remove_file(&legacy_path);
+    if legacy_path.exists() && std::fs::remove_file(&legacy_path).is_err() {
+        let backup = allocate_old_backup_path(&legacy_path);
+        let _ = std::fs::rename(&legacy_path, backup);
     }
 
     let mut saved_icon = entry.icon.clone();
@@ -737,8 +736,13 @@ where
                 && icon_bytes.len() > 8
             {
                 let icon_path = plugin_dir.join("logo.png");
-                if std::fs::write(&icon_path, &icon_bytes).is_ok() {
+                let icon_tmp = plugin_dir.join(format!("logo.png.{}.tmp", std::process::id()));
+                if std::fs::write(&icon_tmp, &icon_bytes).is_ok()
+                    && replace_file_allowing_in_use(&icon_tmp, &icon_path).is_ok()
+                {
                     saved_icon = "logo.png".to_string();
+                } else {
+                    let _ = std::fs::remove_file(&icon_tmp);
                 }
             }
         }
@@ -762,16 +766,182 @@ where
         entry: exe_name,
     };
     let manifest_path = plugin_dir.join("plugin.json");
+    let manifest_tmp = plugin_dir.join(format!("plugin.json.{}.tmp", std::process::id()));
     let manifest_json =
         serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
-    std::fs::write(manifest_path, manifest_json)
+    std::fs::write(&manifest_tmp, manifest_json)
+        .map_err(|e| format!("写入 plugin.json 临时文件失败: {e}"))?;
+    replace_file_allowing_in_use(&manifest_tmp, &manifest_path)
         .map_err(|e| format!("写入 plugin.json 失败: {e}"))?;
+
+    cleanup_stale_plugin_artifacts_in_dir(&plugin_dir);
 
     Ok(InstalledDynamicPlugin {
         manifest,
         dir: plugin_dir,
         exe_path,
     })
+}
+
+fn is_stale_artifact_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".old")
+        || lower.contains(".old.")
+        || lower.ends_with(".tmp")
+}
+
+fn allocate_old_backup_path(target: &Path) -> PathBuf {
+    let base_old = PathBuf::from(format!("{}.old", target.to_string_lossy()));
+    if !base_old.exists() || std::fs::remove_file(&base_old).is_ok() {
+        return base_old;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    for seq in 0u32..100 {
+        let candidate = if seq == 0 {
+            PathBuf::from(format!("{}.old.{ts}", target.to_string_lossy()))
+        } else {
+            PathBuf::from(format!("{}.old.{ts}.{seq}", target.to_string_lossy()))
+        };
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    PathBuf::from(format!(
+        "{}.old.{ts}.{}",
+        target.to_string_lossy(),
+        std::process::id()
+    ))
+}
+
+/// Replaces `target_path` with `tmp_path` even when `target_path` is a currently running
+/// Windows `.exe`.
+///
+/// Windows forbids deleting or overwriting a running executable directly, but allows renaming
+/// it to a `.old` sibling path. Returns `Ok(true)` if the displaced `.old` file is still
+/// locked by a running process and deferred for later cleanup.
+fn replace_file_allowing_in_use(tmp_path: &Path, target_path: &Path) -> Result<bool, String> {
+    if !target_path.exists() {
+        return std::fs::rename(tmp_path, target_path)
+            .map(|()| false)
+            .map_err(|e| {
+                let _ = std::fs::remove_file(tmp_path);
+                e.to_string()
+            });
+    }
+
+    let backup_path = allocate_old_backup_path(target_path);
+    if let Err(e) = std::fs::rename(target_path, &backup_path) {
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(e.to_string());
+    }
+
+    if let Err(e) = std::fs::rename(tmp_path, target_path) {
+        let _ = std::fs::rename(&backup_path, target_path);
+        let _ = std::fs::remove_file(tmp_path);
+        return Err(e.to_string());
+    }
+
+    // Best-effort immediate removal; if a running plugin process still holds the old image,
+    // keep the `.old` file until that process exits and clean it up on the next reload/startup.
+    let deferred_cleanup = std::fs::remove_file(&backup_path).is_err();
+    Ok(deferred_cleanup)
+}
+
+/// Removes any unlocked `.old` / `.old.*` / `.tmp` artifacts left inside a plugin directory.
+pub fn cleanup_stale_plugin_artifacts_in_dir(dir: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_stale_artifact_filename)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Returns `true` if a plugin directory still has a locked `.old` binary from an in-use update.
+pub fn has_stale_old_binary(plugin_dir: &Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(plugin_dir) else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains(".exe.old") || lower.contains(".wasm.old") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn normalize_path_for_prefix_compare(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    let normalized = stripped.replace('/', "\\").to_ascii_lowercase();
+    PathBuf::from(normalized)
+}
+
+fn path_is_within_dir(candidate: &Path, dir: &Path) -> bool {
+    let norm_cand = normalize_path_for_prefix_compare(candidate);
+    let norm_dir = normalize_path_for_prefix_compare(dir);
+    norm_cand.starts_with(&norm_dir)
+}
+
+/// Terminates any running process whose executable resides inside `dir` (excluding this host
+/// process) and briefly waits for file locks to release.
+pub fn terminate_processes_in_dir(dir: &Path) -> usize {
+    let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let self_pid = std::process::id();
+    let refresh = ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet);
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
+
+    let mut killed_pids = Vec::new();
+    for (pid, proc_info) in sys.processes() {
+        if pid.as_u32() == self_pid {
+            continue;
+        }
+        let Some(exe) = proc_info.exe() else {
+            continue;
+        };
+        if path_is_within_dir(exe, &canonical_dir) || path_is_within_dir(exe, dir) {
+            if proc_info.kill() {
+                killed_pids.push(*pid);
+            }
+        }
+    }
+
+    if !killed_pids.is_empty() {
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(120));
+            sys.refresh_processes_specifics(ProcessesToUpdate::Some(&killed_pids), true, refresh);
+            if killed_pids.iter().all(|pid| sys.process(*pid).is_none()) {
+                break;
+            }
+        }
+    }
+
+    killed_pids.len()
 }
 
 fn non_empty_opt(v: Option<String>) -> Option<String> {
@@ -916,6 +1086,7 @@ fn check_static_release_manifest(
     let resp = match ureq::get(url)
         .set("User-Agent", &format!("RTools/{current_version}"))
         .set("Cache-Control", "no-cache")
+        .set("Pragma", "no-cache")
         .timeout(std::time::Duration::from_secs(10))
         .call()
     {
@@ -1018,7 +1189,9 @@ where
     let dir = std::env::temp_dir().join("RTools-Update");
     std::fs::create_dir_all(&dir).map_err(|e| format!("创建更新临时目录失败: {e}"))?;
     let dest = dir.join(filename);
-    std::fs::write(&dest, &bytes).map_err(|e| format!("保存更新包失败: {e}"))?;
+    let tmp = dir.join(format!("{filename}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, &bytes).map_err(|e| format!("保存更新包临时文件失败: {e}"))?;
+    replace_file_allowing_in_use(&tmp, &dest).map_err(|e| format!("保存更新包失败: {e}"))?;
     Ok(dest)
 }
 
@@ -1091,6 +1264,9 @@ for ($i = 0; $i -lt 25; $i++) {{
     try {{
         if (Test-Path -LiteralPath $backup) {{
             Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $backup) {{
+                $backup = "$target.old.$(Get-Date -Format 'yyyyMMddHHmmssfff').$i"
+            }}
         }}
         if (Test-Path -LiteralPath $target) {{
             Move-Item -LiteralPath $target -Destination $backup -Force -ErrorAction Stop
@@ -1169,26 +1345,70 @@ fn find_extracted_rtools_exe(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Cleans up any lingering `.old` binary left over from a previous seamless hot-update.
+/// Cleans up any lingering `.old` / `.tmp` binaries left over from previous host or plugin
+/// seamless updates.
 pub fn cleanup_stale_update_artifacts() {
-    if let Ok(exe) = std::env::current_exe() {
-        let old = PathBuf::from(format!("{}.old", exe.to_string_lossy()));
-        if old.exists() {
-            let _ = std::fs::remove_file(old);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && let Some(exe_name) = exe.file_name().and_then(|s| s.to_str())
+    {
+        let old_prefix = format!("{exe_name}.old").to_ascii_lowercase();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|n| n.to_ascii_lowercase().starts_with(&old_prefix))
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
         }
     }
+
+    let plugins_root = crate::plugins_dir();
+    if let Ok(rd) = std::fs::read_dir(plugins_root) {
+        for entry in rd.flatten() {
+            let dir = entry.path();
+            if dir.is_dir() {
+                cleanup_stale_plugin_artifacts_in_dir(&dir);
+            }
+        }
+    }
+
+    crate::plugin::cleanup_stale_payload_files();
 }
 
-/// Removes an installed dynamic plugin directory.
+/// Removes an installed dynamic plugin directory, terminating any lingering plugin processes
+/// running from that directory if the first deletion attempt encounters a Windows file lock.
 pub fn uninstall_plugin(id: &str) -> Result<(), String> {
     let dir = crate::plugins_dir().join(id);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("卸载插件失败: {e}"))?;
+    if !dir.exists() {
+        return Ok(());
     }
-    Ok(())
+    if std::fs::remove_dir_all(&dir).is_ok() {
+        return Ok(());
+    }
+
+    // A standalone (`window` mode) or background plugin process may still lock its `.exe`.
+    let _ = terminate_processes_in_dir(&dir);
+
+    let mut last_err = String::new();
+    for _ in 0..6 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = e.to_string();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+    }
+    Err(format!("卸载插件失败: {last_err}"))
 }
 
-/// Scans `%LOCALAPPDATA%\cpui-tools\plugins` for installed dynamic Rust plugins.
+/// Scans `%LOCALAPPDATA%\RTools\plugins` for installed dynamic Rust plugins.
 pub fn load_installed_dynamic_plugins() -> Vec<InstalledDynamicPlugin> {
     let root = crate::plugins_dir();
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -1200,6 +1420,7 @@ pub fn load_installed_dynamic_plugins() -> Vec<InstalledDynamicPlugin> {
         if !dir.is_dir() {
             continue;
         }
+        cleanup_stale_plugin_artifacts_in_dir(&dir);
         let manifest_path = dir.join("plugin.json");
         let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
             continue;
@@ -1306,5 +1527,62 @@ mod tests {
         assert_eq!(cfg.sources.len(), 3);
         // Official builtin cannot be removed
         assert!(!cfg.remove_source("official"));
+    }
+
+    #[test]
+    fn replace_file_and_stale_artifact_cleanup_work() {
+        let base = std::env::temp_dir().join(format!(
+            "rtools-store-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let target = base.join("sample.exe");
+        let tmp = base.join("sample.exe.tmp");
+        std::fs::write(&target, b"MZ-old").unwrap();
+        std::fs::write(&tmp, b"MZ-new").unwrap();
+
+        let deferred = replace_file_allowing_in_use(&tmp, &target).unwrap();
+        assert!(!deferred);
+        assert_eq!(std::fs::read(&target).unwrap(), b"MZ-new");
+        assert!(!tmp.exists());
+        assert!(!has_stale_old_binary(&base));
+
+        // Simulated leftover `.old` and `.tmp` artifacts
+        let stale_old = base.join("sample.exe.old.12345");
+        let stale_tmp = base.join("plugin.json.99.tmp");
+        std::fs::write(&stale_old, b"MZ-stale").unwrap();
+        std::fs::write(&stale_tmp, b"{}").unwrap();
+        assert!(has_stale_old_binary(&base));
+
+        cleanup_stale_plugin_artifacts_in_dir(&base);
+        assert!(!stale_old.exists());
+        assert!(!stale_tmp.exists());
+        assert!(!has_stale_old_binary(&base));
+        assert!(target.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_within_dir_respects_component_boundaries_and_windows_prefixes() {
+        let dir = Path::new(r"C:\Users\Demo\AppData\Local\RTools\plugins\secret-reader");
+        assert!(path_is_within_dir(
+            Path::new(r"\\?\C:\Users\Demo\AppData\Local\RTools\plugins\secret-reader\secret-reader.exe"),
+            dir
+        ));
+        assert!(path_is_within_dir(
+            Path::new(r"c:/users/demo/appdata/local/rtools/plugins/secret-reader/secret-reader.exe.old"),
+            dir
+        ));
+        // Sibling plugin with matching string prefix must NOT match
+        assert!(!path_is_within_dir(
+            Path::new(r"C:\Users\Demo\AppData\Local\RTools\plugins\secret-reader-pro\secret-reader-pro.exe"),
+            dir
+        ));
     }
 }

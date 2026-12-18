@@ -2,12 +2,48 @@ use cpui::{Ui, Waker};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::db::PluginDb;
 use crate::win_util::CREATE_NO_WINDOW;
+
+static PAYLOAD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+    }
+    // Reject all-numeric last label so invalid IPs like `999.1.1.1:80` or `1.2.3:80` don't pass.
+    labels
+        .last()
+        .is_some_and(|tld| tld.bytes().any(|b| b.is_ascii_alphabetic()))
+}
 
 /// Content matcher rule declared by plugin manifests (`regex` / `over`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,19 +110,25 @@ impl ContentMatcher {
                 None
             }
             ContentMatcher::IpOrHostPort => {
-                let host = s.split(':').next().unwrap_or(s);
-                let parts: Vec<&str> = host.split('.').collect();
-                if parts.len() == 4
-                    && parts
-                        .iter()
-                        .all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u8>().is_ok())
-                {
-                    if let Some(port_s) = s.split(':').nth(1) {
-                        if port_s.parse::<u16>().is_ok() {
-                            return Some(980);
-                        }
-                    } else {
-                        return Some(860);
+                if s.chars().any(char::is_whitespace) {
+                    return None;
+                }
+                if let Ok(sa) = s.parse::<SocketAddrV4>() {
+                    return (sa.port() > 0).then_some(980);
+                }
+                if s.parse::<Ipv4Addr>().is_ok() {
+                    return Some(860);
+                }
+                if let Some((host, port_s)) = s.split_once(':') {
+                    if port_s.contains(':')
+                        || port_s.is_empty()
+                        || port_s.len() > 5
+                        || !port_s.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    if port_s.parse::<u16>().is_ok_and(|p| p > 0) && is_valid_hostname(host) {
+                        return Some(940);
                     }
                 }
                 None
@@ -95,11 +137,7 @@ impl ContentMatcher {
                 let mut iter = s.split_whitespace();
                 let first = iter.next()?;
                 let second = iter.next()?;
-                let parts: Vec<&str> = first.split('.').collect();
-                if parts.len() == 4
-                    && parts.iter().all(|p| p.parse::<u8>().is_ok())
-                    && second.contains('.')
-                {
+                if first.parse::<Ipv4Addr>().is_ok() && second.contains('.') {
                     return Some(970);
                 }
                 None
@@ -117,15 +155,22 @@ impl ContentMatcher {
                 if !is_ebook_ext {
                     return None;
                 }
-                let path = std::path::Path::new(candidate);
-                if path.is_file() {
-                    return Some(1060);
+                let is_unc = candidate.starts_with(r"\\") || candidate.starts_with("//");
+                // Never run synchronous `Path::is_file()` on UNC paths (unreachable SMB shares
+                // can freeze the UI thread for 20-45 seconds).
+                if !is_unc {
+                    let path = Path::new(candidate);
+                    if path.is_file() {
+                        return Some(1060);
+                    }
                 }
-                let looks_like_path = (candidate.len() >= 3
-                    && candidate.as_bytes()[1] == b':'
-                    && (candidate.as_bytes()[2] == b'\\' || candidate.as_bytes()[2] == b'/'))
-                    || candidate.starts_with("\\\\")
-                    || candidate.starts_with('/');
+                let bytes = candidate.as_bytes();
+                let looks_like_drive_path = bytes.len() >= 3
+                    && bytes[0].is_ascii_alphabetic()
+                    && bytes[1] == b':'
+                    && (bytes[2] == b'\\' || bytes[2] == b'/');
+                let looks_like_path =
+                    looks_like_drive_path || is_unc || candidate.starts_with('/');
                 if looks_like_path {
                     Some(920)
                 } else {
@@ -516,11 +561,12 @@ impl InstalledDynamicPlugin {
     ) -> Result<(), String> {
         let local_dir = crate::db::plugin_local_data_dir(&self.manifest.id);
         let payload_file = if !payload.is_empty() {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0);
-            let p = local_dir.join(format!("payload_{}_{}.txt", std::process::id(), ts));
+            let seq = PAYLOAD_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = local_dir.join(format!("payload_{}_{}_{}.txt", std::process::id(), ts, seq));
             std::fs::write(&p, payload)
                 .map_err(|e| format!("写入插件载荷文件失败: {e}"))?;
             Some(p)
@@ -550,8 +596,12 @@ impl InstalledDynamicPlugin {
             cmd.env("RTOOLS_POS_Y", format!("{}", y.round() as i32));
         }
 
-        cmd.spawn()
-            .map_err(|e| format!("启动窗口插件 {} 失败: {e}", self.manifest.name))?;
+        if let Err(e) = cmd.spawn() {
+            if let Some(ref pf) = payload_file {
+                let _ = std::fs::remove_file(pf);
+            }
+            return Err(format!("启动窗口插件 {} 失败: {e}", self.manifest.name));
+        }
         Ok(())
     }
 
@@ -566,6 +616,7 @@ impl InstalledDynamicPlugin {
             )?
         } else {
             let mut child = Command::new(&self.exe_path)
+                .current_dir(&self.dir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -574,20 +625,73 @@ impl InstalledDynamicPlugin {
                 .map_err(|e| format!("启动插件 {} 失败: {e}", self.manifest.name))?;
 
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = writeln!(stdin, "{line}");
+                let req_line = line.clone();
+                let _ = thread::Builder::new()
+                    .name("rtools-plugin-stdin".to_string())
+                    .spawn(move || {
+                        let _ = writeln!(stdin, "{req_line}");
+                        let _ = stdin.flush();
+                        // Dropping stdin closes the write end immediately (EOF)
+                    });
             }
 
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| "无法读取插件输出".to_string())?;
-            let mut reader = BufReader::new(stdout);
-            let mut buf = String::new();
-            reader
-                .read_line(&mut buf)
-                .map_err(|e| format!("读取插件响应失败: {e}"))?;
-            let _ = child.wait();
-            buf
+            let stdout = match child.stdout.take() {
+                Some(s) => s,
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("无法读取插件输出".to_string());
+                }
+            };
+
+            let (tx, rx) = mpsc::channel::<Result<String, String>>();
+            let _ = thread::Builder::new()
+                .name("rtools-plugin-stdout".to_string())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stdout);
+                    let mut buf = String::new();
+                    let res = reader
+                        .read_line(&mut buf)
+                        .map(|_| buf)
+                        .map_err(|e| format!("读取插件响应失败: {e}"));
+                    let _ = tx.send(res);
+                });
+
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(Ok(buf)) => {
+                    // Briefly allow the child to exit cleanly, then force-terminate so it cannot leak.
+                    let deadline = Instant::now() + Duration::from_millis(200);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => break,
+                            Ok(None) if Instant::now() < deadline => {
+                                thread::sleep(Duration::from_millis(10));
+                            }
+                            _ => {
+                                let _ = child.kill();
+                                let _ = child.wait();
+                                break;
+                            }
+                        }
+                    }
+                    buf
+                }
+                Ok(Err(e)) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("插件 {} 响应超时（超过 10 秒）", self.manifest.name));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("插件 {} 通信通道意外关闭", self.manifest.name));
+                }
+            }
         };
 
         let resp = serde_json::from_str::<DynamicResponse>(out_line.trim())
@@ -608,6 +712,51 @@ impl InstalledDynamicPlugin {
     }
 }
 
+/// Removes temporary `payload_*.txt` handoff files older than 10 minutes from
+/// `%LOCALAPPDATA%\RTools\local_data\*`.
+pub fn cleanup_stale_payload_files() {
+    let local_root = crate::data_dir().join("local_data");
+    cleanup_stale_payload_files_in_root(&local_root, Duration::from_secs(600));
+}
+
+fn cleanup_stale_payload_files_in_root(local_root: &Path, max_age: Duration) {
+    let Ok(rd) = std::fs::read_dir(local_root) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for dir_entry in rd.flatten() {
+        let plugin_dir = dir_entry.path();
+        if !plugin_dir.is_dir() {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(&plugin_dir) else {
+            continue;
+        };
+        for file_entry in files.flatten() {
+            let path = file_entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !lower.starts_with("payload_") || !lower.ends_with(".txt") {
+                continue;
+            }
+            let is_stale = path
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age > max_age);
+            if is_stale {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -623,6 +772,47 @@ mod tests {
         assert!(ContentMatcher::EbookFile.match_score(r"E:\read\story.MOBI").is_some());
         assert!(ContentMatcher::EbookFile.match_score("hello.txt").is_none());
         assert!(ContentMatcher::EbookFile.match_score(r"D:\books\photo.png").is_none());
+    }
+
+    #[test]
+    fn ebook_file_matcher_unc_and_drive_letter_boundaries() {
+        // Invalid drive letters (non-ASCII-alphabetic first byte) must be rejected
+        assert!(ContentMatcher::EbookFile.match_score(r"1:\books\novel.txt").is_none());
+        assert!(ContentMatcher::EbookFile.match_score(r"_:\books\novel.epub").is_none());
+        assert!(ContentMatcher::EbookFile.match_score(r":\books\novel.txt").is_none());
+
+        // UNC path must match quickly without doing synchronous network SMB stat
+        let t0 = Instant::now();
+        let unc_score = ContentMatcher::EbookFile
+            .match_score(r"\\192.0.2.1\unreachable-share\novel.epub");
+        assert_eq!(unc_score, Some(920));
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "UNC check must not block on SMB stat"
+        );
+    }
+
+    #[test]
+    fn ip_or_host_port_matcher_strict_parsing() {
+        // Valid IPv4 and IPv4:port
+        assert_eq!(ContentMatcher::IpOrHostPort.match_score("192.168.1.10"), Some(860));
+        assert_eq!(ContentMatcher::IpOrHostPort.match_score("192.168.1.10:3389"), Some(980));
+        // Valid host:port
+        assert_eq!(ContentMatcher::IpOrHostPort.match_score("localhost:3389"), Some(940));
+        assert_eq!(ContentMatcher::IpOrHostPort.match_score("rdp.corp.example.com:3389"), Some(940));
+
+        // Reject extra colons, whitespace, `+` signs, port 0, out-of-range octets/ports
+        assert!(ContentMatcher::IpOrHostPort.match_score("10.0.0.1:80: err").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("10.0.0.1:80:90").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("10.0.0.1:+80").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("+10.0.0.1:80").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("10.+0.0.1").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("10.0.0.1:0").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("10.0.0.1:70000").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("999.1.1.1:80").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("1.2.3:80").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("line:42").is_none());
+        assert!(ContentMatcher::IpOrHostPort.match_score("http://10.0.0.1:80").is_none());
     }
 
     #[test]

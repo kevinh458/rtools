@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -62,7 +62,7 @@ impl AppEntry {
             LaunchTarget::ShellPath(p) => win_util::shell_open(p),
             LaunchTarget::Command { exe, args } => {
                 let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                win_util::spawn_detached(exe, &refs)
+                win_util::spawn_visible(exe, &refs)
             }
             LaunchTarget::UwpAppId(app_id) => win_util::open_uwp_app(app_id),
             LaunchTarget::Uri(uri) => win_util::shell_open(uri),
@@ -179,6 +179,8 @@ pub struct AppIndex {
     _watcher: Option<RecommendedWatcher>,
     last_refresh: Arc<Mutex<Instant>>,
     scanning: Arc<Mutex<bool>>,
+    rescan_pending: Arc<AtomicBool>,
+    pending_waker: Arc<Mutex<Option<cpui::Waker>>>,
     version: Arc<AtomicU64>,
 }
 
@@ -197,6 +199,8 @@ impl AppIndex {
         let dirty_flag = Arc::new(Mutex::new(false));
         let last_refresh = Arc::new(Mutex::new(Instant::now()));
         let scanning = Arc::new(Mutex::new(false));
+        let rescan_pending = Arc::new(AtomicBool::new(false));
+        let pending_waker = Arc::new(Mutex::new(None));
         let version = Arc::new(AtomicU64::new(1));
 
         let db = PluginDb::new("rtools-core");
@@ -230,6 +234,8 @@ impl AppIndex {
             _watcher: watcher,
             last_refresh,
             scanning,
+            rescan_pending,
+            pending_waker,
             version,
         };
         index.trigger_rescan(None);
@@ -256,19 +262,25 @@ impl AppIndex {
         items: Vec<LocalLaunchItem>,
         waker: Option<cpui::Waker>,
     ) {
-        if let Ok(mut g) = self.local_launch_enabled.lock() {
-            *g = enabled;
-        }
-        if let Ok(mut g) = self.local_launch_items.lock() {
-            *g = items.clone();
-        }
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.retain(|e| e.kind != AppKind::LocalLaunch);
-            if enabled {
-                let mut custom_entries = Vec::new();
-                append_local_launch_entries(&items, &mut custom_entries);
-                custom_entries.extend(guard.drain(..));
-                *guard = custom_entries;
+        {
+            let mut enabled_g = self
+                .local_launch_enabled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut items_g = self
+                .local_launch_items
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *enabled_g = enabled;
+            *items_g = items;
+            if let Ok(mut guard) = self.entries.lock() {
+                guard.retain(|e| e.kind != AppKind::LocalLaunch);
+                if enabled {
+                    let mut custom_entries = Vec::new();
+                    append_local_launch_entries(&items_g, &mut custom_entries);
+                    custom_entries.extend(guard.drain(..));
+                    *guard = custom_entries;
+                }
             }
         }
         self.version.fetch_add(1, Ordering::Relaxed);
@@ -279,56 +291,110 @@ impl AppIndex {
 
     /// Triggers an asynchronous full rescan of Start Menu, UWP/Store apps, System tools, and custom dirs.
     pub fn trigger_rescan(&self, waker: Option<cpui::Waker>) {
-        if let Ok(mut s) = self.scanning.lock() {
+        {
+            let mut s = self.scanning.lock().unwrap_or_else(|e| e.into_inner());
             if *s {
+                self.rescan_pending.store(true, Ordering::SeqCst);
+                if let Some(w) = waker
+                    && let Ok(mut pw) = self.pending_waker.lock()
+                {
+                    *pw = Some(w);
+                }
                 return;
             }
             *s = true;
         }
+        self.rescan_pending.store(false, Ordering::SeqCst);
+
         let entries = Arc::clone(&self.entries);
-        let custom_dirs = self
-            .custom_dirs
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
-        let ll_enabled = self
-            .local_launch_enabled
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(true);
-        let ll_items = self
-            .local_launch_items
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let custom_dirs_arc = Arc::clone(&self.custom_dirs);
+        let local_launch_enabled_arc = Arc::clone(&self.local_launch_enabled);
+        let local_launch_items_arc = Arc::clone(&self.local_launch_items);
         let last_refresh = Arc::clone(&self.last_refresh);
         let scanning = Arc::clone(&self.scanning);
+        let rescan_pending = Arc::clone(&self.rescan_pending);
+        let pending_waker = Arc::clone(&self.pending_waker);
         let dirty_flag = Arc::clone(&self.dirty_flag);
         let version = Arc::clone(&self.version);
 
-        std::thread::spawn(move || {
-            let scanned = scan_all_apps(&custom_dirs, ll_enabled, &ll_items);
-            // Pre-warm icons for the top system & StartMenu entries off the UI thread
-            for entry in scanned.iter().take(36) {
-                crate::icon_util::prefetch_app_icon(&entry.target);
+        struct ScanningGuard {
+            scanning: Arc<Mutex<bool>>,
+            active: bool,
+        }
+        impl Drop for ScanningGuard {
+            fn drop(&mut self) {
+                if self.active
+                    && let Ok(mut s) = self.scanning.lock()
+                {
+                    *s = false;
+                }
             }
-            if let Ok(mut guard) = entries.lock() {
-                *guard = scanned;
-            }
-            if let Ok(mut t) = last_refresh.lock() {
-                *t = Instant::now();
-            }
-            if let Ok(mut d) = dirty_flag.lock() {
-                *d = false;
-            }
-            if let Ok(mut s) = scanning.lock() {
-                *s = false;
-            }
-            version.fetch_add(1, Ordering::Relaxed);
-            if let Some(w) = waker {
-                w.wake();
-            }
-        });
+        }
+
+        let spawn_res = std::thread::Builder::new()
+            .name("rtools-app-scan".into())
+            .spawn(move || {
+                let mut guard = ScanningGuard {
+                    scanning: Arc::clone(&scanning),
+                    active: true,
+                };
+                let mut cur_waker = waker;
+
+                loop {
+                    let custom_dirs = custom_dirs_arc
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+
+                    let scanned_base = scan_all_apps(&custom_dirs, false, &[]);
+                    // Pre-warm icons for the top system & StartMenu entries off the UI thread
+                    for entry in scanned_base.iter().take(36) {
+                        crate::icon_util::prefetch_app_icon(&entry.target);
+                    }
+
+                    // Re-read the latest local launch config atomically while committing entries
+                    // so concurrent `set_local_launch` edits are never clobbered by a stale snapshot.
+                    {
+                        let ll_enabled = local_launch_enabled_arc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let ll_items = local_launch_items_arc
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let merged =
+                            merge_local_launch_into_scanned(*ll_enabled, &ll_items, scanned_base);
+                        if let Ok(mut entries_g) = entries.lock() {
+                            *entries_g = merged;
+                        }
+                    }
+
+                    if let Ok(mut t) = last_refresh.lock() {
+                        *t = Instant::now();
+                    }
+                    if let Ok(mut d) = dirty_flag.lock() {
+                        *d = false;
+                    }
+                    version.fetch_add(1, Ordering::Relaxed);
+                    if let Some(w) = cur_waker.take() {
+                        w.wake();
+                    }
+
+                    let mut s = scanning.lock().unwrap_or_else(|e| e.into_inner());
+                    if rescan_pending.swap(false, Ordering::SeqCst) {
+                        cur_waker = pending_waker.lock().ok().and_then(|mut g| g.take());
+                        continue;
+                    }
+                    *s = false;
+                    guard.active = false;
+                    break;
+                }
+            });
+
+        if spawn_res.is_err()
+            && let Ok(mut s) = self.scanning.lock()
+        {
+            *s = false;
+        }
     }
 
     /// Checks whether watched folders changed or the periodic refresh interval elapsed.
@@ -470,6 +536,25 @@ fn append_local_launch_entries(items: &[LocalLaunchItem], out: &mut Vec<AppEntry
             tokens: SearchTokens::new(&item.name, &aliases),
         });
     }
+}
+
+fn merge_local_launch_into_scanned(
+    local_launch_enabled: bool,
+    local_launch_items: &[LocalLaunchItem],
+    scanned_base: Vec<AppEntry>,
+) -> Vec<AppEntry> {
+    if !local_launch_enabled || local_launch_items.is_empty() {
+        return scanned_base;
+    }
+    let mut merged = Vec::with_capacity(local_launch_items.len() + scanned_base.len());
+    append_local_launch_entries(local_launch_items, &mut merged);
+    let seen_local: HashSet<String> = merged.iter().map(|e| e.name.to_lowercase()).collect();
+    for entry in scanned_base {
+        if entry.kind != AppKind::LocalLaunch && !seen_local.contains(&entry.name.to_lowercase()) {
+            merged.push(entry);
+        }
+    }
+    merged
 }
 
 fn scan_all_apps(
@@ -657,7 +742,9 @@ fn add_common_app_aliases(name: &str, aliases: &mut Vec<String>) {
     let lower = name.to_lowercase();
     let extra: &[&str] = if lower.contains("visual studio code") || lower == "code" {
         &["vscode", "code", "vsc"]
-    } else if lower.contains("wechat") || lower.contains("微信") {
+    } else if lower.contains("企业微信") || lower.contains("wecom") || lower.contains("wxwork") {
+        &["qywx", "wecom", "wxwork"]
+    } else if lower.contains("wechat") || lower.contains("微信") || lower.contains("weixin") {
         &["wx", "wechat", "weixin"]
     } else if lower.contains("chrome") {
         &["chrome", "google", "浏览器"]
@@ -667,8 +754,6 @@ fn add_common_app_aliases(name: &str, aliases: &mut Vec<String>) {
         &["dd", "dingtalk", "dingding"]
     } else if lower.contains("feishu") || lower.contains("飞书") {
         &["fs", "feishu", "lark"]
-    } else if lower.contains("weixin") || lower.contains("企业微信") {
-        &["qywx", "wecom", "wxwork"]
     } else if lower.contains("idea") {
         &["idea", "intellij", "java"]
     } else if lower.contains("navicat") {
@@ -889,5 +974,39 @@ mod tests {
         assert!(is_ignored_app_id(r"C:\ProgramData\Microsoft\Windows\Start Menu\Documentation.url"));
         assert!(is_ignored_app_id(r"C:\Tools\manual.chm"));
         assert!(!is_ignored_app_id("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"));
+    }
+
+    #[test]
+    fn wecom_alias_takes_precedence_over_wechat() {
+        let mut wecom_aliases = Vec::new();
+        add_common_app_aliases("企业微信", &mut wecom_aliases);
+        assert!(wecom_aliases.iter().any(|a| a == "qywx"));
+        assert!(wecom_aliases.iter().any(|a| a == "wecom"));
+        assert!(wecom_aliases.iter().any(|a| a == "wxwork"));
+
+        let mut wechat_aliases = Vec::new();
+        add_common_app_aliases("微信", &mut wechat_aliases);
+        assert!(wechat_aliases.iter().any(|a| a == "wx"));
+        assert!(wechat_aliases.iter().any(|a| a == "wechat"));
+        assert!(!wechat_aliases.iter().any(|a| a == "wecom"));
+    }
+
+    #[test]
+    fn merge_local_launch_preserves_latest_items_and_dedups() {
+        let base = builtin_system_apps();
+        let items = vec![LocalLaunchItem {
+            id: "local:custom-calc".to_string(),
+            name: "计算器".to_string(),
+            path: r"C:\Tools\mycalc.exe".to_string(),
+            pinned: false,
+        }];
+        let merged = merge_local_launch_into_scanned(true, &items, base);
+        assert_eq!(merged[0].kind, AppKind::LocalLaunch);
+        assert_eq!(merged[0].id, "local:custom-calc");
+        assert_eq!(
+            merged.iter().filter(|e| e.name == "计算器").count(),
+            1,
+            "local launch item should deduplicate matching base entry"
+        );
     }
 }

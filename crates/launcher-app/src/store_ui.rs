@@ -372,6 +372,7 @@ impl StoreUiState {
                     &installed_map,
                     &remote_map,
                     store_loading,
+                    store_status,
                     store_progress,
                     &mut act,
                 );
@@ -463,7 +464,11 @@ impl StoreUiState {
 
                                 if !updatable_entries.is_empty()
                                     && ui
-                                        .button(format!("更新全部 ({})", updatable_entries.len()))
+                                        .button(if store_loading {
+                                            "更新中…".to_string()
+                                        } else {
+                                            format!("更新全部 ({})", updatable_entries.len())
+                                        })
                                         .icon(IconName::Download)
                                         .primary()
                                         .small()
@@ -521,10 +526,11 @@ impl StoreUiState {
                                                 ))
                                                 .icon(IconName::Download)
                                                 .clicked()
-                                                && !store_loading
+                                            && !store_loading
                                         {
                                             act.batch_update = updatable_entries.to_vec();
-                                        } else if !installable_entries.is_empty()
+                                        }
+                                        if !installable_entries.is_empty()
                                             && ui
                                                 .menu_item(format!(
                                                     "一键安装全部 ({})",
@@ -532,7 +538,7 @@ impl StoreUiState {
                                                 ))
                                                 .icon(IconName::Download)
                                                 .clicked()
-                                                && !store_loading
+                                            && !store_loading
                                         {
                                             act.batch_install = installable_entries.to_vec();
                                         }
@@ -599,6 +605,16 @@ impl StoreUiState {
                         });
                     return;
                 };
+
+                // Auto-reset stale source filter if the selected source was disabled/removed
+                // or only <= 1 repository remains active.
+                if reg.source_statuses.len() <= 1
+                    || self.selected_source_filter.as_deref().is_some_and(|sid| {
+                        !reg.source_statuses.iter().any(|st| st.source_id == sid)
+                    })
+                {
+                    self.selected_source_filter = None;
+                }
 
                 // Multi-repo filter bar (shown whenever >= 2 repositories are active)
                 if reg.source_statuses.len() > 1 {
@@ -861,6 +877,15 @@ impl StoreUiState {
                     act.fetch_registry = true;
                     act.toast = Some("已移除自定义插件仓库".to_string());
                 } else if toggled_any {
+                    let enabled = store_settings.enabled_sources();
+                    if enabled.len() <= 1
+                        || self
+                            .selected_source_filter
+                            .as_deref()
+                            .is_some_and(|sid| !enabled.iter().any(|s| s.id == sid))
+                    {
+                        self.selected_source_filter = None;
+                    }
                     act.save_store_settings = true;
                     act.fetch_registry = true;
                 }
@@ -991,7 +1016,11 @@ impl StoreUiState {
                                                 .icon_only()
                                                 .primary()
                                                 .small()
-                                                .tooltip(format!("更新到 v{}", entry.version))
+                                                .tooltip(if store_loading {
+                                                    "正在处理其他任务，请稍候…".to_string()
+                                                } else {
+                                                    format!("更新到 v{}", entry.version)
+                                                })
                                                 .response();
                                             if r.hovered() {
                                                 ui.set_cursor(CursorIcon::Pointer);
@@ -1021,10 +1050,14 @@ impl StoreUiState {
                                             .icon_only()
                                             .ghost()
                                             .small()
-                                            .tooltip(format!(
-                                                "下载安装 v{} ({} KB)",
-                                                entry.version, entry.size_kb
-                                            ))
+                                            .tooltip(if store_loading {
+                                                "正在处理其他任务，请稍候…".to_string()
+                                            } else {
+                                                format!(
+                                                    "下载安装 v{} ({} KB)",
+                                                    entry.version, entry.size_kb
+                                                )
+                                            })
                                             .response();
                                         if r.hovered() {
                                             ui.set_cursor(CursorIcon::Pointer);
@@ -1064,6 +1097,7 @@ impl StoreUiState {
         installed_map: &HashMap<String, (usize, &InstalledDynamicPlugin)>,
         remote_map: &HashMap<String, &RemotePluginEntry>,
         store_loading: bool,
+        store_status: &str,
         store_progress: Option<&DownloadProgress>,
         act: &mut StoreUiActions,
     ) {
@@ -1183,12 +1217,16 @@ impl StoreUiState {
                             .icon_only()
                             .ghost()
                             .small()
-                            .tooltip("卸载此插件")
+                            .tooltip(if store_loading {
+                                "请等待当前下载/更新完成后再卸载"
+                            } else {
+                                "卸载此插件"
+                            })
                             .response();
-                        if rm.hovered() {
+                        if rm.hovered() && !store_loading {
                             ui.set_cursor(CursorIcon::Pointer);
                         }
-                        if rm.clicked() {
+                        if rm.clicked() && !store_loading {
                             act.uninstall_id = Some(plugin_id.to_string());
                             self.selected_plugin_id = None;
                             self.show_plugin_gear_menu = false;
@@ -1227,7 +1265,10 @@ impl StoreUiState {
                                 });
                                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                                     ui.switch(&mut cfg.allow_push_search, "");
-                                    ui.text("允许推送内容到搜索框").text_sm();
+                                    ui.text("允许推送内容到搜索框（预留）")
+                                        .text_sm()
+                                        .muted()
+                                        .tooltip("预留配置：待插件通信协议支持主动推送搜索后生效");
                                 });
                                 ui.separator();
                                 ui.row().w_fill().items_center().gap(10).children(|ui| {
@@ -1256,6 +1297,37 @@ impl StoreUiState {
                 // Plugin Header Card (Icon + Name + Version + Description + Open/Install Button)
                 if let Some(prog) = store_progress {
                     render_download_progress_card(ui, prog);
+                } else if !store_loading && store_status.starts_with('✗') {
+                    ui.row()
+                        .w_fill()
+                        .px(12)
+                        .py(9)
+                        .rounded_md()
+                        .bg(t.danger.alpha(0.10))
+                        .border(1.0, t.danger.alpha(0.40))
+                        .children(|ui| {
+                            ui.text(store_status)
+                                .text_sm()
+                                .font_medium()
+                                .text_color(t.danger);
+                        });
+                } else if !store_loading
+                    && store_status.starts_with('✓')
+                    && store_status.contains(&name)
+                {
+                    ui.row()
+                        .w_fill()
+                        .px(12)
+                        .py(9)
+                        .rounded_md()
+                        .bg(t.accent.alpha(0.10))
+                        .border(1.0, t.accent.alpha(0.32))
+                        .children(|ui| {
+                            ui.text(store_status)
+                                .text_sm()
+                                .font_medium()
+                                .text_color(t.accent);
+                        });
                 }
                 ui.row().w_fill().gap(14).items_center().children(|ui| {
                     ui.image(&bmp).size(56, 56);
@@ -1279,7 +1351,11 @@ impl StoreUiState {
                         if has_update
                             && let Some(re) = remote
                             && ui
-                                .button(format!("更新 v{}", re.version))
+                                .button(if store_loading {
+                                    "更新中…".to_string()
+                                } else {
+                                    format!("更新 v{}", re.version)
+                                })
                                 .primary()
                                 .small()
                                 .clicked()

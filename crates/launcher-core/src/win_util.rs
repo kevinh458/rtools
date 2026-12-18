@@ -1,13 +1,15 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
-use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
@@ -20,7 +22,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
 };
-use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
@@ -37,22 +39,24 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SetActiveWindow, SetFocus, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
     VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, CallNextHookEx, DispatchMessageW,
-    EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GetAncestor,
-    GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK, HWND_NOTOPMOST,
-    HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG, MSLLHOOKSTRUCT,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowsHookExW, ShowWindow,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
-    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WindowFromPoint,
+    EVENT_SYSTEM_FOREGROUND, EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE,
+    GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
+    HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SW_SHOWNORMAL,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
+    SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
+    WM_XBUTTONDOWN, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 const CF_UNICODETEXT: u32 = 13;
 const MAX_CLIPBOARD_CHARS: usize = 2 * 1024 * 1024;
@@ -64,23 +68,31 @@ pub fn clipboard_sequence_number() -> u32 {
 }
 
 /// Reads plain Unicode text directly from the Windows clipboard without spawning any process.
-/// Returns `None` if the clipboard is busy, does not contain text, is empty, or exceeds 2M chars.
-pub fn read_clipboard_text() -> Option<String> {
+///
+/// - `Err(())`: clipboard could not be opened (transiently locked by another process).
+/// - `Ok(None)`: clipboard opened successfully, but does not contain non-empty Unicode text.
+/// - `Ok(Some(text))`: clipboard contains non-empty Unicode text.
+pub fn read_clipboard_text_checked() -> Result<Option<String>, ()> {
     unsafe {
         if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return None;
+            return Err(());
         }
         let result = (|| {
             let handle = GetClipboardData(CF_UNICODETEXT);
             if handle.is_null() {
                 return None;
             }
+            let byte_size = GlobalSize(handle as _);
+            if byte_size < 2 {
+                return None;
+            }
+            let max_units = (byte_size / 2).min(MAX_CLIPBOARD_CHARS);
             let ptr = GlobalLock(handle as _) as *const u16;
             if ptr.is_null() {
                 return None;
             }
             let mut len = 0usize;
-            while len < MAX_CLIPBOARD_CHARS && *ptr.add(len) != 0 {
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let slice = std::slice::from_raw_parts(ptr, len);
@@ -93,17 +105,92 @@ pub fn read_clipboard_text() -> Option<String> {
             }
         })();
         CloseClipboard();
-        result
+        Ok(result)
     }
 }
 
-/// Opens a file, folder, URL, or executable via Windows ShellExecute (`cmd /C start`).
+/// Reads plain Unicode text directly from the Windows clipboard without spawning any process.
+/// Returns `None` if the clipboard is busy, does not contain text, is empty, or exceeds 2M chars.
+pub fn read_clipboard_text() -> Option<String> {
+    read_clipboard_text_checked().ok().flatten()
+}
+
+/// Opens a file, folder, URL, or executable directly via Win32 `ShellExecuteW`
+/// (bypassing `cmd.exe` to prevent `&`/`|`/`^`/`%` URL truncation and command injection).
 pub fn shell_open(target: &str) -> Result<(), String> {
-    let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "start", "", target])
-        .creation_flags(CREATE_NO_WINDOW);
-    cmd.spawn().map_err(|e| format!("打开失败: {e}"))?;
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("打开失败: 目标路径或链接不能为空".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("打开失败: 目标包含非法空字符".to_string());
+    }
+    let target_w = to_wide(trimmed);
+    let ret = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            target_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = ret as isize;
+    if code <= 32 {
+        let reason = match code {
+            0 => "操作系统内存或资源不足",
+            2 => "找不到指定的文件",
+            3 => "找不到指定的路径",
+            5 => "拒绝访问",
+            8 => "内存不足",
+            26 => "共享冲突",
+            27 => "文件名关联不完整或无效",
+            31 => "没有与此类型关联的应用程序",
+            32 => "找不到所需的动态链接库",
+            _ => "ShellExecuteW 调用失败",
+        };
+        return Err(format!("打开失败: {reason} (错误码 {code})"));
+    }
     Ok(())
+}
+
+/// Validates that `url` uses an allowed web/mail scheme (`http://`, `https://`, `mailto:`)
+/// and contains no control characters or line breaks.
+fn validate_safe_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("无效的 URL: 链接不能为空".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("无效的 URL: 包含非法控制字符或换行符".to_string());
+    }
+    let rest = if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("http://")
+    {
+        &trimmed[7..]
+    } else if let Some(prefix) = trimmed.get(..8)
+        && prefix.eq_ignore_ascii_case("https://")
+    {
+        &trimmed[8..]
+    } else if let Some(prefix) = trimmed.get(..7)
+        && prefix.eq_ignore_ascii_case("mailto:")
+    {
+        &trimmed[7..]
+    } else {
+        return Err("拒绝打开不受支持的协议，仅允许 http://、https:// 和 mailto:".to_string());
+    };
+    if rest.trim().is_empty() {
+        return Err("无效的 URL: 协议后缺少目标地址".to_string());
+    }
+    Ok(trimmed)
+}
+
+/// Opens an external URL after enforcing an explicit scheme whitelist (`http://`, `https://`, `mailto:`)
+/// and rejecting control characters / newlines (safe for untrusted plugin `open_url` calls).
+pub fn shell_open_url_safe(url: &str) -> Result<(), String> {
+    let safe_url = validate_safe_url(url)?;
+    shell_open(safe_url)
 }
 
 /// Launches an executable or shortcut with UAC administrator elevation (`RunAs`).
@@ -150,11 +237,25 @@ pub fn resolve_shortcut_target(path: &str) -> String {
     path.to_string()
 }
 
-/// Launches an executable directly with optional arguments.
+/// Launches an executable directly with optional arguments without creating a console window.
 pub fn spawn_detached(exe: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new(exe);
     cmd.args(args).creation_flags(CREATE_NO_WINDOW);
     cmd.spawn().map_err(|e| format!("启动 {exe} 失败: {e}"))?;
+    Ok(())
+}
+
+/// Launches an executable with a visible console/window (`CREATE_NEW_CONSOLE`), so interactive
+/// console tools like `cmd.exe` and `powershell.exe` always open a visible console window even
+/// when spawned from a Windows GUI subsystem host.
+pub fn spawn_visible(program: &str, args: &[&str]) -> Result<(), String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .creation_flags(CREATE_NEW_CONSOLE);
+    cmd.spawn().map_err(|e| format!("启动 {program} 失败: {e}"))?;
     Ok(())
 }
 
@@ -164,10 +265,23 @@ pub fn open_uwp_app(app_id: &str) -> Result<(), String> {
     spawn_detached("explorer.exe", &[&arg])
 }
 
-/// Reveals a file or folder in Windows Explorer (`explorer /select,<path>`).
+fn format_explorer_select_arg(path: &str) -> String {
+    let cleaned = path.trim().trim_matches('"');
+    format!("/select,\"{cleaned}\"")
+}
+
+/// Reveals a file or folder in Windows Explorer (`explorer /select,"<path>"`).
 pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
-    let arg = format!("/select,{path}");
-    spawn_detached("explorer.exe", &[&arg])
+    let cleaned = path.trim().trim_matches('"');
+    if cleaned.is_empty() {
+        return Err("定位路径不能为空".to_string());
+    }
+    let raw = format_explorer_select_arg(cleaned);
+    Command::new("explorer.exe")
+        .raw_arg(&raw)
+        .spawn()
+        .map_err(|e| format!("打开资源管理器失败: {e}"))?;
+    Ok(())
 }
 
 /// Opens Windows Terminal (or PowerShell fallback) at the given directory or parent directory.
@@ -234,31 +348,122 @@ pub fn flush_dns() -> Result<String, String> {
     }
 }
 
-/// Writes `content` to `dest_path`, automatically elevating with UAC if direct write fails with permission denied.
-pub fn write_file_elevated(dest_path: &str, content: &str) -> Result<(), String> {
-    if std::fs::write(dest_path, content).is_ok() {
+static ELEVATED_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempFileGuard(PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn validate_elevated_dest_path(dest_path: &str) -> Result<PathBuf, String> {
+    if dest_path.trim().is_empty() {
+        return Err("目标路径不能为空".to_string());
+    }
+    if dest_path.contains('\0') || dest_path.chars().any(|c| c.is_control()) {
+        return Err("目标路径包含非法控制字符".to_string());
+    }
+    let raw = Path::new(dest_path);
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("无法解析目标绝对路径: {e}"))?
+            .join(raw)
+    };
+    if abs.is_dir() {
+        return Err("目标路径是目录，无法直接写入文件".to_string());
+    }
+    Ok(abs)
+}
+
+fn encode_powershell_command(script: &str) -> String {
+    let mut utf16_bytes = Vec::with_capacity(script.len() * 2);
+    for u in script.encode_utf16() {
+        utf16_bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(utf16_bytes)
+}
+
+fn build_elevated_copy_inner_script(src_path: &str, dst_path: &str, flush_dns: bool) -> String {
+    let src_b64 = base64::engine::general_purpose::STANDARD.encode(src_path.as_bytes());
+    let dst_b64 = base64::engine::general_purpose::STANDARD.encode(dst_path.as_bytes());
+    let mut script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $src = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{src_b64}')); \
+         $dst = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{dst_b64}')); \
+         Copy-Item -LiteralPath $src -Destination $dst -Force"
+    );
+    if flush_dns {
+        script.push_str("; ipconfig /flushdns | Out-Null");
+    }
+    script
+}
+
+/// Writes `content` to `dest_path`, automatically elevating with UAC if direct write fails.
+/// Does NOT flush DNS unless explicitly requested via [`write_file_elevated_with_options`].
+pub fn write_file_elevated(dest_path: &str, content: impl AsRef<[u8]>) -> Result<(), String> {
+    write_file_elevated_with_options(dest_path, content, false)
+}
+
+/// Writes `content` to `dest_path`, automatically elevating with UAC if direct write fails,
+/// with optional DNS cache flush (`flush_dns`).
+///
+/// Uses Base64-encoded paths inside UTF-16LE `-EncodedCommand` scripts so arbitrary characters
+/// in paths can never cause PowerShell command injection.
+pub fn write_file_elevated_with_options(
+    dest_path: &str,
+    content: impl AsRef<[u8]>,
+    flush_dns: bool,
+) -> Result<(), String> {
+    let abs_dest = validate_elevated_dest_path(dest_path)?;
+    let bytes = content.as_ref();
+
+    if std::fs::write(&abs_dest, bytes).is_ok() {
+        if flush_dns {
+            let _ = self::flush_dns();
+        }
         return Ok(());
     }
 
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = ELEVATED_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!(
-        "rtools_elevated_{}.tmp",
-        std::process::id()
+        "rtools_elevated_{}_{}_{}.tmp",
+        std::process::id(),
+        ts,
+        seq
     ));
-    std::fs::write(&tmp, content).map_err(|e| format!("写入临时文件失败: {e}"))?;
+    let _tmp_guard = TempFileGuard(tmp.clone());
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入临时文件失败: {e}"))?;
 
-    let src_esc = tmp.to_string_lossy().replace('\'', "''");
-    let dst_esc = dest_path.replace('\'', "''");
-    let ps_cmd = format!(
-        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-Command','Copy-Item -LiteralPath ''{src_esc}'' -Destination ''{dst_esc}'' -Force; ipconfig /flushdns | Out-Null'); exit $p.ExitCode"
+    let src_str = tmp.to_string_lossy();
+    let dst_str = abs_dest.to_string_lossy();
+    let inner_script = build_elevated_copy_inner_script(&src_str, &dst_str, flush_dns);
+    let inner_encoded = encode_powershell_command(&inner_script);
+
+    let outer_script = format!(
+        "$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle Hidden -Wait -PassThru \
+         -ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{inner_encoded}'); \
+         if ($null -eq $p) {{ exit 1 }}; exit $p.ExitCode"
     );
+    let outer_encoded = encode_powershell_command(&outer_script);
 
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &ps_cmd])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &outer_encoded,
+        ])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("提权写入失败: {e}"))?;
-
-    let _ = std::fs::remove_file(&tmp);
 
     if out.status.success() {
         Ok(())
@@ -531,6 +736,22 @@ fn to_wide(s: &str) -> Vec<u16> {
         .collect()
 }
 
+struct HKeyGuard(HKEY);
+
+impl Drop for HKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn format_auto_start_command(exe_path: &str) -> String {
+    format!("\"{exe_path}\" --silent")
+}
+
 pub fn is_auto_start_enabled() -> bool {
     let subkey = to_wide(RUN_SUBKEY);
     let val_name = to_wide(RUN_VALUE_NAME);
@@ -539,20 +760,29 @@ pub fn is_auto_start_enabled() -> bool {
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
             return false;
         }
-        let exists = RegQueryValueExW(
+        let _guard = HKeyGuard(hkey);
+        RegQueryValueExW(
             hkey,
             val_name.as_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-        ) == 0;
-        RegCloseKey(hkey);
-        exists
+        ) == 0
     }
 }
 
 pub fn set_auto_start(enabled: bool) -> Result<(), String> {
+    let command_wide = if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("获取程序路径失败: {e}"))?
+            .to_string_lossy()
+            .into_owned();
+        Some(to_wide(&format_auto_start_command(&exe)))
+    } else {
+        None
+    };
+
     let subkey = to_wide(RUN_SUBKEY);
     let val_name = to_wide(RUN_VALUE_NAME);
     unsafe {
@@ -561,13 +791,8 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
         if rc != 0 {
             return Err(format!("无法打开开机自启注册表项 (错误码 {rc})"));
         }
-        let res = if enabled {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("获取程序路径失败: {e}"))?
-                .to_string_lossy()
-                .into_owned();
-            let quoted = format!("\"{exe}\"");
-            let data = to_wide(&quoted);
+        let _guard = HKeyGuard(hkey);
+        if let Some(data) = command_wide {
             let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
             let st = RegSetValueExW(
                 hkey,
@@ -585,9 +810,7 @@ pub fn set_auto_start(enabled: bool) -> Result<(), String> {
         } else {
             let _ = RegDeleteValueW(hkey, val_name.as_ptr());
             Ok(())
-        };
-        RegCloseKey(hkey);
-        res
+        }
     }
 }
 
@@ -795,11 +1018,23 @@ const MOD_MASK_ALT: u32 = 1 << 0;
 const MOD_MASK_CTRL: u32 = 1 << 1;
 const MOD_MASK_SHIFT: u32 = 1 << 2;
 
+static HOTKEY_HOOK_GEN: AtomicU64 = AtomicU64::new(0);
 static HOOK_TARGET_VK: AtomicU32 = AtomicU32::new(0);
 static HOOK_TARGET_MODS: AtomicU32 = AtomicU32::new(0);
 static HOOK_TRIGGER_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_SWALLOWED_DOWN: AtomicBool = AtomicBool::new(false);
 static HOOK_SINK: Mutex<Option<(Sender<()>, cpui::Waker)>> = Mutex::new(None);
+
+fn clear_hotkey_globals_if_current(hook_gen: u64) {
+    let mut guard = HOOK_SINK.lock().unwrap_or_else(|e| e.into_inner());
+    if HOTKEY_HOOK_GEN.load(Ordering::SeqCst) == hook_gen {
+        HOOK_TARGET_VK.store(0, Ordering::SeqCst);
+        HOOK_TARGET_MODS.store(0, Ordering::SeqCst);
+        HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
+        HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
+        *guard = None;
+    }
+}
 
 fn encode_mods(alt: bool, ctrl: bool, shift: bool) -> u32 {
     let mut m = 0;
@@ -882,6 +1117,7 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 
 /// Dedicated Win32 low-level keyboard hook thread for reliable global hotkey interception.
 pub struct GlobalHotkeyHook {
+    hook_gen: u64,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
     rx: Receiver<()>,
@@ -896,16 +1132,19 @@ impl GlobalHotkeyHook {
         waker: cpui::Waker,
     ) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
-        HOOK_TARGET_VK.store(vk, Ordering::SeqCst);
-        HOOK_TARGET_MODS.store(encode_mods(alt, ctrl, shift), Ordering::SeqCst);
-        HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
-        HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = HOOK_SINK.lock() {
+        let hook_gen = {
+            let mut guard = HOOK_SINK.lock().unwrap_or_else(|e| e.into_inner());
+            let hook_gen = HOTKEY_HOOK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            HOOK_TARGET_VK.store(vk, Ordering::SeqCst);
+            HOOK_TARGET_MODS.store(encode_mods(alt, ctrl, shift), Ordering::SeqCst);
+            HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
+            HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
             *guard = Some((tx, waker));
-        }
+            hook_gen
+        };
 
         let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
-        let thread = thread::Builder::new()
+        let thread = match thread::Builder::new()
             .name("rtools-ll-hotkey".into())
             .spawn(move || unsafe {
                 let mut msg: MSG = std::mem::zeroed();
@@ -928,15 +1167,29 @@ impl GlobalHotkeyHook {
                     DispatchMessageW(&msg);
                 }
                 let _ = UnhookWindowsHookEx(hook);
-            })
-            .ok()?;
+            }) {
+            Ok(t) => t,
+            Err(_) => {
+                clear_hotkey_globals_if_current(hook_gen);
+                return None;
+            }
+        };
 
-        let tid = ready_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .ok()
-            .flatten()?;
+        let tid = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Some(tid)) => tid,
+            Ok(None) => {
+                clear_hotkey_globals_if_current(hook_gen);
+                let _ = thread.join();
+                return None;
+            }
+            Err(_) => {
+                clear_hotkey_globals_if_current(hook_gen);
+                return None;
+            }
+        };
 
         Some(Self {
+            hook_gen,
             thread_id: tid,
             thread: Some(thread),
             rx,
@@ -944,6 +1197,9 @@ impl GlobalHotkeyHook {
     }
 
     pub fn update_hotkey(&self, vk: u32, alt: bool, ctrl: bool, shift: bool) {
+        if HOTKEY_HOOK_GEN.load(Ordering::SeqCst) != self.hook_gen {
+            return;
+        }
         HOOK_TARGET_VK.store(vk, Ordering::SeqCst);
         HOOK_TARGET_MODS.store(encode_mods(alt, ctrl, shift), Ordering::SeqCst);
         HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
@@ -962,12 +1218,7 @@ impl GlobalHotkeyHook {
 
 impl Drop for GlobalHotkeyHook {
     fn drop(&mut self) {
-        HOOK_TARGET_VK.store(0, Ordering::SeqCst);
-        HOOK_TRIGGER_DOWN.store(false, Ordering::SeqCst);
-        HOOK_SWALLOWED_DOWN.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = HOOK_SINK.lock() {
-            *guard = None;
-        }
+        clear_hotkey_globals_if_current(self.hook_gen);
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
         }
@@ -1006,21 +1257,51 @@ pub fn foreground_process_name() -> Option<String> {
     }
 }
 
-/// Returns the process executable filename of the window under screen coordinate `(x, y)`.
+struct HwndProcessCacheEntry {
+    hwnd: isize,
+    pid: u32,
+    proc_name: Option<String>,
+    cached_at: Instant,
+}
+
+static HWND_PROCESS_CACHE: Mutex<Option<HwndProcessCacheEntry>> = Mutex::new(None);
+const HWND_PROCESS_CACHE_TTL: Duration = Duration::from_millis(500);
+
+/// Returns the process executable filename of the window under screen coordinate `(x, y)`,
+/// backed by a short-TTL per-root-HWND cache to keep low-level mouse hooks fast.
 fn process_at_point(x: i32, y: i32) -> (u32, Option<String>) {
     unsafe {
         let hwnd = WindowFromPoint(POINT { x, y });
         let target = if hwnd.is_null() {
             GetForegroundWindow()
         } else {
-            hwnd
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if root.is_null() { hwnd } else { root }
         };
         if target.is_null() {
             return (0, None);
         }
+        let target_raw = target as isize;
+        if let Ok(guard) = HWND_PROCESS_CACHE.try_lock()
+            && let Some(ref entry) = *guard
+            && entry.hwnd == target_raw
+            && entry.cached_at.elapsed() <= HWND_PROCESS_CACHE_TTL
+        {
+            return (entry.pid, entry.proc_name.clone());
+        }
+
         let mut pid: u32 = 0;
         GetWindowThreadProcessId(target, &mut pid);
-        (pid, query_process_name(pid))
+        let proc_name = query_process_name(pid);
+        if let Ok(mut guard) = HWND_PROCESS_CACHE.try_lock() {
+            *guard = Some(HwndProcessCacheEntry {
+                hwnd: target_raw,
+                pid,
+                proc_name: proc_name.clone(),
+                cached_at: Instant::now(),
+            });
+        }
+        (pid, proc_name)
     }
 }
 
@@ -1158,6 +1439,17 @@ enum MouseReplayCmd {
     Quit,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum MouseTimerCmd {
+    /// Arm (or re-arm) the long-press timer for `gen_id`.
+    Arm { gen_id: u32, delay_ms: u32 },
+    /// Cancel any pending long-press timer.
+    Cancel,
+    /// Clean shutdown of the persistent timer worker.
+    Quit,
+}
+
+static MOUSE_HOOK_GEN: AtomicU64 = AtomicU64::new(0);
 /// `0 = Disabled`, `1 = MiddleClick`, `2 = LongRightClick`, `3 = XButton1`, `4 = XButton2`
 static MOUSE_HOOK_MODE: AtomicU32 = AtomicU32::new(0);
 static MOUSE_LONG_PRESS_MS: AtomicU32 = AtomicU32::new(300);
@@ -1167,6 +1459,7 @@ static MOUSE_RDOWN_X: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI3
 static MOUSE_RDOWN_Y: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 static MOUSE_HOOK_SINK: Mutex<Option<(Sender<MouseTriggerEvent>, cpui::Waker)>> = Mutex::new(None);
 static MOUSE_REPLAY_TX: Mutex<Option<Sender<MouseReplayCmd>>> = Mutex::new(None);
+static MOUSE_TIMER_TX: Mutex<Option<Sender<MouseTimerCmd>>> = Mutex::new(None);
 static MOUSE_BLOCKED_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn make_mouse_input(flags: u32) -> INPUT {
@@ -1190,6 +1483,95 @@ fn send_replay_cmd(cmd: MouseReplayCmd) {
         && let Some(ref tx) = *guard
     {
         let _ = tx.send(cmd);
+    }
+}
+
+fn send_timer_cmd(cmd: MouseTimerCmd) {
+    if let Ok(guard) = MOUSE_TIMER_TX.try_lock()
+        && let Some(ref tx) = *guard
+    {
+        let _ = tx.send(cmd);
+    }
+}
+
+fn clear_mouse_globals_if_current(hook_gen: u64) {
+    let mut sink_g = MOUSE_HOOK_SINK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut replay_g = MOUSE_REPLAY_TX.lock().unwrap_or_else(|e| e.into_inner());
+    let mut timer_g = MOUSE_TIMER_TX.lock().unwrap_or_else(|e| e.into_inner());
+    if MOUSE_HOOK_GEN.load(Ordering::SeqCst) == hook_gen {
+        MOUSE_HOOK_MODE.store(0, Ordering::SeqCst);
+        MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
+        *sink_g = None;
+        *replay_g = None;
+        *timer_g = None;
+    }
+}
+
+fn handle_long_press_timeout(gen_id: u32) {
+    if MOUSE_RBUTTON_GEN.load(Ordering::SeqCst) != gen_id {
+        return;
+    }
+    let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
+    let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
+    let (cx, cy) = cursor_pos().unwrap_or((ox, oy));
+    if exceeded_drag_threshold(ox, oy, cx, cy) {
+        return;
+    }
+    if MOUSE_RBTN_STATE
+        .compare_exchange(
+            RBTN_HOLDING,
+            RBTN_TRIGGERED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        )
+        .is_ok()
+    {
+        let (still_blocked, fg) = is_blocked_or_self(cx, cy);
+        if !still_blocked {
+            emit_mouse_trigger(cx, cy, fg);
+        } else {
+            // Unexpectedly over self/blocked window -> fall back cleanly
+            MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
+        }
+    }
+}
+
+fn run_mouse_timer_loop(rx: Receiver<MouseTimerCmd>) {
+    let mut armed: Option<(u32, Instant)> = None;
+    loop {
+        let cmd = match armed {
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+            Some((gen_id, deadline)) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    armed = None;
+                    handle_long_press_timeout(gen_id);
+                    continue;
+                }
+                match rx.recv_timeout(deadline - now) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => {
+                        armed = None;
+                        handle_long_press_timeout(gen_id);
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        };
+
+        match cmd {
+            MouseTimerCmd::Arm { gen_id, delay_ms } => {
+                armed = Some((gen_id, Instant::now() + Duration::from_millis(delay_ms as u64)));
+            }
+            MouseTimerCmd::Cancel => {
+                armed = None;
+            }
+            MouseTimerCmd::Quit => break,
+        }
     }
 }
 
@@ -1284,7 +1666,8 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let prev = MOUSE_RBTN_STATE.swap(RBTN_IDLE, Ordering::SeqCst);
             match prev {
                 RBTN_HOLDING => {
-                    // Released before long-press threshold -> replay normal right-click!
+                    // Released before long-press threshold -> cancel timer & replay normal right-click!
+                    send_timer_cmd(MouseTimerCmd::Cancel);
                     send_replay_cmd(MouseReplayCmd::RightClick);
                     return 1;
                 }
@@ -1321,37 +1704,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             MOUSE_RBTN_STATE.store(RBTN_HOLDING, Ordering::SeqCst);
                             let delay_ms =
                                 MOUSE_LONG_PRESS_MS.load(Ordering::Relaxed).clamp(150, 1200);
-                            std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(
-                                    delay_ms as u64,
-                                ));
-                                if MOUSE_RBUTTON_GEN.load(Ordering::SeqCst) != gen_id {
-                                    return;
-                                }
-                                let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
-                                let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
-                                let (cx, cy) = cursor_pos().unwrap_or((ox, oy));
-                                if exceeded_drag_threshold(ox, oy, cx, cy) {
-                                    return;
-                                }
-                                if MOUSE_RBTN_STATE
-                                    .compare_exchange(
-                                        RBTN_HOLDING,
-                                        RBTN_TRIGGERED,
-                                        Ordering::SeqCst,
-                                        Ordering::SeqCst,
-                                    )
-                                    .is_ok()
-                                {
-                                    let (still_blocked, fg) = is_blocked_or_self(cx, cy);
-                                    if !still_blocked {
-                                        emit_mouse_trigger(cx, cy, fg);
-                                    } else {
-                                        // Unexpectedly over self/blocked window -> fall back cleanly
-                                        MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
-                                    }
-                                }
-                            });
+                            send_timer_cmd(MouseTimerCmd::Arm { gen_id, delay_ms });
                             // Swallow WM_RBUTTONDOWN immediately so desktop/apps don't select or capture!
                             return 1;
                         }
@@ -1370,6 +1723,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                                     )
                                     .is_ok()
                             {
+                                send_timer_cmd(MouseTimerCmd::Cancel);
                                 // User is right-dragging: replay the deferred right-down at the origin.
                                 send_replay_cmd(MouseReplayCmd::RightDownAt {
                                     ox,
@@ -1391,6 +1745,7 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
                             )
                             .is_ok()
                         {
+                            send_timer_cmd(MouseTimerCmd::Cancel);
                             let ox = MOUSE_RDOWN_X.load(Ordering::Relaxed);
                             let oy = MOUSE_RDOWN_Y.load(Ordering::Relaxed);
                             send_replay_cmd(MouseReplayCmd::RightDownAt {
@@ -1423,9 +1778,13 @@ unsafe extern "system" fn ll_mouse_proc(code: i32, wparam: WPARAM, lparam: LPARA
 
 /// Dedicated Win32 low-level mouse hook thread for Super Panel triggering.
 pub struct GlobalMouseHook {
+    hook_gen: u64,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
+    replay_tx: Option<Sender<MouseReplayCmd>>,
     replay_thread: Option<JoinHandle<()>>,
+    timer_tx: Option<Sender<MouseTimerCmd>>,
+    timer_thread: Option<JoinHandle<()>>,
     rx: Receiver<MouseTriggerEvent>,
 }
 
@@ -1438,20 +1797,26 @@ impl GlobalMouseHook {
     ) -> Option<Self> {
         let (tx, rx) = mpsc::channel();
         let (replay_tx, replay_rx) = mpsc::channel::<MouseReplayCmd>();
-        MOUSE_HOOK_MODE.store(mode, Ordering::SeqCst);
-        MOUSE_LONG_PRESS_MS.store(long_press_ms.clamp(150, 1200), Ordering::SeqCst);
-        MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
-        if let Ok(mut b) = MOUSE_BLOCKED_APPS.lock() {
-            *b = blocked_apps;
-        }
-        if let Ok(mut guard) = MOUSE_HOOK_SINK.lock() {
-            *guard = Some((tx, waker));
-        }
-        if let Ok(mut guard) = MOUSE_REPLAY_TX.lock() {
-            *guard = Some(replay_tx);
-        }
+        let (timer_tx, timer_rx) = mpsc::channel::<MouseTimerCmd>();
 
-        let replay_thread = thread::Builder::new()
+        let hook_gen = {
+            let mut sink_g = MOUSE_HOOK_SINK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut replay_g = MOUSE_REPLAY_TX.lock().unwrap_or_else(|e| e.into_inner());
+            let mut timer_g = MOUSE_TIMER_TX.lock().unwrap_or_else(|e| e.into_inner());
+            let hook_gen = MOUSE_HOOK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            MOUSE_HOOK_MODE.store(mode, Ordering::SeqCst);
+            MOUSE_LONG_PRESS_MS.store(long_press_ms.clamp(150, 1200), Ordering::SeqCst);
+            MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
+            if let Ok(mut b) = MOUSE_BLOCKED_APPS.lock() {
+                *b = blocked_apps;
+            }
+            *sink_g = Some((tx, waker));
+            *replay_g = Some(replay_tx.clone());
+            *timer_g = Some(timer_tx.clone());
+            hook_gen
+        };
+
+        let replay_thread = match thread::Builder::new()
             .name("rtools-mouse-replay".into())
             .spawn(move || {
                 while let Ok(cmd) = replay_rx.recv() {
@@ -1460,11 +1825,29 @@ impl GlobalMouseHook {
                     }
                     run_replay_cmd(cmd);
                 }
-            })
-            .ok()?;
+            }) {
+            Ok(t) => t,
+            Err(_) => {
+                clear_mouse_globals_if_current(hook_gen);
+                return None;
+            }
+        };
+
+        let timer_thread = match thread::Builder::new()
+            .name("rtools-mouse-timer".into())
+            .spawn(move || run_mouse_timer_loop(timer_rx))
+        {
+            Ok(t) => t,
+            Err(_) => {
+                clear_mouse_globals_if_current(hook_gen);
+                let _ = replay_tx.send(MouseReplayCmd::Quit);
+                let _ = replay_thread.join();
+                return None;
+            }
+        };
 
         let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
-        let thread = thread::Builder::new()
+        let thread = match thread::Builder::new()
             .name("rtools-ll-mouse".into())
             .spawn(move || unsafe {
                 let mut msg: MSG = std::mem::zeroed();
@@ -1482,23 +1865,55 @@ impl GlobalMouseHook {
                     DispatchMessageW(&msg);
                 }
                 let _ = UnhookWindowsHookEx(hook);
-            })
-            .ok()?;
+            }) {
+            Ok(t) => t,
+            Err(_) => {
+                clear_mouse_globals_if_current(hook_gen);
+                let _ = timer_tx.send(MouseTimerCmd::Quit);
+                let _ = replay_tx.send(MouseReplayCmd::Quit);
+                let _ = timer_thread.join();
+                let _ = replay_thread.join();
+                return None;
+            }
+        };
 
-        let tid = ready_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .ok()
-            .flatten()?;
+        let tid = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Some(tid)) => tid,
+            Ok(None) => {
+                clear_mouse_globals_if_current(hook_gen);
+                let _ = timer_tx.send(MouseTimerCmd::Quit);
+                let _ = replay_tx.send(MouseReplayCmd::Quit);
+                let _ = thread.join();
+                let _ = timer_thread.join();
+                let _ = replay_thread.join();
+                return None;
+            }
+            Err(_) => {
+                clear_mouse_globals_if_current(hook_gen);
+                let _ = timer_tx.send(MouseTimerCmd::Quit);
+                let _ = replay_tx.send(MouseReplayCmd::Quit);
+                let _ = timer_thread.join();
+                let _ = replay_thread.join();
+                return None;
+            }
+        };
 
         Some(Self {
+            hook_gen,
             thread_id: tid,
             thread: Some(thread),
+            replay_tx: Some(replay_tx),
             replay_thread: Some(replay_thread),
+            timer_tx: Some(timer_tx),
+            timer_thread: Some(timer_thread),
             rx,
         })
     }
 
     pub fn update_config(&self, mode: u32, long_press_ms: u32, blocked_apps: Vec<String>) {
+        if MOUSE_HOOK_GEN.load(Ordering::SeqCst) != self.hook_gen {
+            return;
+        }
         MOUSE_HOOK_MODE.store(mode, Ordering::SeqCst);
         MOUSE_LONG_PRESS_MS.store(long_press_ms.clamp(150, 1200), Ordering::SeqCst);
         if mode != 2 {
@@ -1509,6 +1924,7 @@ impl GlobalMouseHook {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             );
+            send_timer_cmd(MouseTimerCmd::Cancel);
         }
         if let Ok(mut b) = MOUSE_BLOCKED_APPS.lock() {
             *b = blocked_apps;
@@ -1526,20 +1942,20 @@ impl GlobalMouseHook {
 
 impl Drop for GlobalMouseHook {
     fn drop(&mut self) {
-        MOUSE_HOOK_MODE.store(0, Ordering::SeqCst);
-        MOUSE_RBTN_STATE.store(RBTN_IDLE, Ordering::SeqCst);
-        if let Ok(mut guard) = MOUSE_HOOK_SINK.lock() {
-            *guard = None;
-        }
-        if let Ok(mut guard) = MOUSE_REPLAY_TX.lock() {
-            if let Some(tx) = guard.take() {
-                let _ = tx.send(MouseReplayCmd::Quit);
-            }
-        }
+        clear_mouse_globals_if_current(self.hook_gen);
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
         }
         if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        if let Some(tx) = self.timer_tx.take() {
+            let _ = tx.send(MouseTimerCmd::Quit);
+        }
+        if let Some(tx) = self.replay_tx.take() {
+            let _ = tx.send(MouseReplayCmd::Quit);
+        }
+        if let Some(t) = self.timer_thread.take() {
             let _ = t.join();
         }
         if let Some(t) = self.replay_thread.take() {
@@ -1556,9 +1972,18 @@ impl Drop for GlobalMouseHook {
 // RTools window), so auto-hide on blur never relies solely on winit delivering
 // `WindowEvent::Focused(false)`.
 
+static FG_HOOK_GEN: AtomicU64 = AtomicU64::new(0);
 static FG_HOOK_CHANGED: AtomicBool = AtomicBool::new(false);
 static FG_HOOK_LAST_HWND: AtomicIsize = AtomicIsize::new(0);
 static FG_HOOK_WAKER: Mutex<Option<cpui::Waker>> = Mutex::new(None);
+
+fn clear_fg_globals_if_current(hook_gen: u64) {
+    let mut guard = FG_HOOK_WAKER.lock().unwrap_or_else(|e| e.into_inner());
+    if FG_HOOK_GEN.load(Ordering::SeqCst) == hook_gen {
+        FG_HOOK_CHANGED.store(false, Ordering::SeqCst);
+        *guard = None;
+    }
+}
 
 unsafe extern "system" fn win_event_foreground_proc(
     _hook: HWINEVENTHOOK,
@@ -1573,7 +1998,7 @@ unsafe extern "system" fn win_event_foreground_proc(
     let prev = FG_HOOK_LAST_HWND.swap(raw, Ordering::SeqCst);
     if raw != prev {
         FG_HOOK_CHANGED.store(true, Ordering::Release);
-        if let Ok(guard) = FG_HOOK_WAKER.lock()
+        if let Ok(guard) = FG_HOOK_WAKER.try_lock()
             && let Some(ref w) = *guard
         {
             w.wake();
@@ -1584,21 +2009,25 @@ unsafe extern "system" fn win_event_foreground_proc(
 /// Out-of-context Win32 `EVENT_SYSTEM_FOREGROUND` hook that wakes `cpui::Waker`
 /// whenever the active desktop foreground window changes (zero CPU overhead while idle).
 pub struct GlobalForegroundHook {
+    hook_gen: u64,
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
 }
 
 impl GlobalForegroundHook {
     pub fn start(waker: cpui::Waker) -> Option<Self> {
-        FG_HOOK_CHANGED.store(false, Ordering::SeqCst);
         let initial_fg = unsafe { GetForegroundWindow() as isize };
-        FG_HOOK_LAST_HWND.store(initial_fg, Ordering::SeqCst);
-        if let Ok(mut guard) = FG_HOOK_WAKER.lock() {
+        let hook_gen = {
+            let mut guard = FG_HOOK_WAKER.lock().unwrap_or_else(|e| e.into_inner());
+            let hook_gen = FG_HOOK_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+            FG_HOOK_CHANGED.store(false, Ordering::SeqCst);
+            FG_HOOK_LAST_HWND.store(initial_fg, Ordering::SeqCst);
             *guard = Some(waker);
-        }
+            hook_gen
+        };
 
         let (ready_tx, ready_rx) = mpsc::channel::<Option<u32>>();
-        let thread = thread::Builder::new()
+        let thread = match thread::Builder::new()
             .name("rtools-fg-hook".into())
             .spawn(move || unsafe {
                 let tid = GetCurrentThreadId();
@@ -1624,15 +2053,29 @@ impl GlobalForegroundHook {
                     DispatchMessageW(&msg);
                 }
                 let _ = UnhookWinEvent(hook);
-            })
-            .ok()?;
+            }) {
+            Ok(t) => t,
+            Err(_) => {
+                clear_fg_globals_if_current(hook_gen);
+                return None;
+            }
+        };
 
-        let tid = ready_rx
-            .recv_timeout(std::time::Duration::from_secs(3))
-            .ok()
-            .flatten()?;
+        let tid = match ready_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Some(tid)) => tid,
+            Ok(None) => {
+                clear_fg_globals_if_current(hook_gen);
+                let _ = thread.join();
+                return None;
+            }
+            Err(_) => {
+                clear_fg_globals_if_current(hook_gen);
+                return None;
+            }
+        };
 
         Some(Self {
+            hook_gen,
             thread_id: tid,
             thread: Some(thread),
         })
@@ -1646,9 +2089,7 @@ impl GlobalForegroundHook {
 
 impl Drop for GlobalForegroundHook {
     fn drop(&mut self) {
-        if let Ok(mut guard) = FG_HOOK_WAKER.lock() {
-            *guard = None;
-        }
+        clear_fg_globals_if_current(self.hook_gen);
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
         }
@@ -1675,5 +2116,65 @@ mod tests {
     fn system_dpi_scale_is_sane() {
         let s = system_dpi_scale();
         assert!((1.0..=4.0).contains(&s));
+    }
+
+    #[test]
+    fn shell_open_url_safe_whitelist_enforced() {
+        assert!(validate_safe_url("https://example.com/a?x=1&y=2").is_ok());
+        assert!(validate_safe_url("HTTP://localhost:8080/test").is_ok());
+        assert!(validate_safe_url("  MailTo:user@example.com  ").is_ok());
+
+        // Reject dangerous schemes, local executables, and control chars
+        assert!(shell_open_url_safe("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(shell_open_url_safe("cmd.exe").is_err());
+        assert!(shell_open_url_safe("ms-msdt:/id").is_err());
+        assert!(shell_open_url_safe("javascript:alert(1)").is_err());
+        assert!(shell_open_url_safe("https://example.com\ncalc.exe").is_err());
+        assert!(shell_open_url_safe("https://example.com\r\nfoo").is_err());
+        assert!(shell_open_url_safe("https://example.com\0bar").is_err());
+        assert!(shell_open_url_safe("https://").is_err());
+        assert!(shell_open_url_safe("   ").is_err());
+    }
+
+    #[test]
+    fn elevated_write_script_and_path_validation_resist_injection() {
+        assert!(validate_elevated_dest_path("").is_err());
+        assert!(validate_elevated_dest_path("   ").is_err());
+        assert!(validate_elevated_dest_path("C:\\a\0b.txt").is_err());
+        assert!(validate_elevated_dest_path("C:\\a\nb.txt").is_err());
+
+        let hostile_dst = r"C:\Windows\Temp\evil' ; calc.exe ; $(whoami) `test`.txt";
+        let script_no_dns = build_elevated_copy_inner_script(r"C:\tmp\src.tmp", hostile_dst, false);
+        assert!(!script_no_dns.contains("calc.exe"));
+        assert!(!script_no_dns.contains("whoami"));
+        assert!(!script_no_dns.contains("flushdns"));
+
+        let script_with_dns =
+            build_elevated_copy_inner_script(r"C:\tmp\src.tmp", hostile_dst, true);
+        assert!(script_with_dns.contains("ipconfig /flushdns"));
+
+        let encoded = encode_powershell_command(&script_no_dns);
+        assert!(
+            encoded
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')),
+            "EncodedCommand must only contain base64 chars"
+        );
+    }
+
+    #[test]
+    fn explorer_select_and_autostart_formatting() {
+        assert_eq!(
+            format_explorer_select_arg(r"C:\Program Files\My App\app,1.exe"),
+            r#"/select,"C:\Program Files\My App\app,1.exe""#
+        );
+        assert_eq!(
+            format_explorer_select_arg(r#""C:\Program Files\My App\app.exe""#),
+            r#"/select,"C:\Program Files\My App\app.exe""#
+        );
+        assert_eq!(
+            format_auto_start_command(r"C:\Program Files\RTools\rtools.exe"),
+            r#""C:\Program Files\RTools\rtools.exe" --silent"#
+        );
     }
 }

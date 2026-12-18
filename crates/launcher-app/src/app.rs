@@ -7,6 +7,7 @@ use cpui_desktop::{
     Event as HotkeyEvent, GlobalShortcuts, SingleInstance, Tray, TrayEvent, TrayItem, TrayMenu,
 };
 use launcher_core::app_scanner::{AppEntry, AppIndex, LaunchTarget};
+use launcher_core::db::{self, CloudSyncProvider};
 use launcher_core::fuzzy::SearchTokens;
 use launcher_core::icon_util;
 use launcher_core::panel::{HostToPanelMsg, PanelEffect, PanelSession};
@@ -27,8 +28,10 @@ use crate::settings_ui::{SettingsTab, SettingsViewState};
 use crate::store_ui::StoreUiState;
 use crate::super_panel::{
     FLOAT_BALL_SIZE, FloatBallState, SUPER_PANEL_H, SUPER_PANEL_W, SuperPanelState,
+    canonical_super_panel_item_id, compute_cursor_monitor_center_pos, contains_super_panel_kind,
     default_float_ball_pos, default_float_ball_pos_in_rect, float_ball_window,
-    is_float_ball_pos_in_rect, is_float_ball_pos_visible, super_panel_window,
+    is_float_ball_pos_in_rect, is_float_ball_pos_visible, is_logical_rect_visible,
+    super_panel_kind_eq, super_panel_window,
 };
 use crate::{rtools_dark_theme, rtools_light_theme, to_cpui_appearance};
 
@@ -241,6 +244,10 @@ enum StoreBgEvent {
     },
     Progress(DownloadProgress),
     PluginInstalled(Result<InstalledDynamicPlugin, String>),
+    PluginUninstalled {
+        id: String,
+        result: Result<(), String>,
+    },
     BatchFinished {
         action_label: &'static str,
         succeeded: usize,
@@ -268,6 +275,7 @@ pub struct RToolsApp {
     super_panel: SuperPanelState,
     applied_accent: AccentPreset,
     applied_appearance: AppearanceMode,
+    last_known_ui_dark: bool,
 
     // Floating Ball & Super Panel orchestration flags
     want_sync_float_ball: bool,
@@ -285,6 +293,7 @@ pub struct RToolsApp {
     main_pinned: bool,
     last_window_height: f32,
     last_known_pos: Option<(f32, f32)>,
+    last_saved_window_pos: Option<(i32, i32)>,
     input_press_origin: Option<(f32, f32)>,
     hidden_at: Option<Instant>,
     hidden_by_blur_at: Option<Instant>,
@@ -292,10 +301,12 @@ pub struct RToolsApp {
     fade_in_start: Option<Instant>,
     pending_reposition: bool,
     pending_force_focus: bool,
+    pending_blur_recheck_at: Option<Instant>,
     was_window_focused: bool,
 
     // One-shot clipboard auto-capture state
     last_consumed_clip_seq: u32,
+    pending_sync_clip_seq: bool,
     clipboard_payload: Option<String>,
 
     // Core search & cached NavGrid
@@ -414,6 +425,9 @@ impl RToolsApp {
         let registered_hotkey = settings.hotkey;
         let applied_accent = settings.accent;
         let applied_appearance = settings.appearance;
+        let last_known_ui_dark = !matches!(settings.appearance, AppearanceMode::Light);
+        let last_saved_window_pos = settings.last_window_pos;
+        let start_silent = std::env::args().any(|a| a == "--silent");
         // Record the clipboard sequence present at startup so stale pre-launch copies don't pop up
         let initial_clip_seq = win_util::clipboard_sequence_number();
 
@@ -435,6 +449,7 @@ impl RToolsApp {
             super_panel: SuperPanelState::new(),
             applied_accent,
             applied_appearance,
+            last_known_ui_dark,
             want_sync_float_ball: true,
             want_reset_float_ball_pos: false,
             want_sync_mouse_hook: true,
@@ -448,15 +463,18 @@ impl RToolsApp {
             main_pinned: false,
             last_window_height: 460.0,
             last_known_pos: None,
+            last_saved_window_pos,
             input_press_origin: None,
-            hidden_at: None,
+            hidden_at: if start_silent { Some(Instant::now()) } else { None },
             hidden_by_blur_at: None,
-            shown_at: Some(Instant::now()),
+            shown_at: if start_silent { None } else { Some(Instant::now()) },
             fade_in_start: None,
             pending_reposition: false,
-            pending_force_focus: true,
+            pending_force_focus: !start_silent,
+            pending_blur_recheck_at: None,
             was_window_focused: false,
             last_consumed_clip_seq: initial_clip_seq,
+            pending_sync_clip_seq: false,
             clipboard_payload: None,
             app_index,
             query: String::new(),
@@ -521,8 +539,35 @@ impl RToolsApp {
         }
     }
 
+    fn effective_dark_mode(&self) -> bool {
+        match self.settings.appearance {
+            AppearanceMode::Dark => true,
+            AppearanceMode::Light => false,
+            AppearanceMode::System => self.last_known_ui_dark,
+        }
+    }
+
+    fn toggle_appearance_mode(&mut self) {
+        self.settings.appearance = if self.effective_dark_mode() {
+            AppearanceMode::Light
+        } else {
+            AppearanceMode::Dark
+        };
+        let _ = self.settings.save();
+    }
+
+    fn toast_duration(msg: &str) -> Duration {
+        if msg.starts_with('✗') || msg.contains("失败") || msg.contains("错误") {
+            Duration::from_secs(6)
+        } else {
+            Duration::from_secs(3)
+        }
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+        let m = msg.into();
+        let dur = Self::toast_duration(&m);
+        self.toast = Some((m, Instant::now() + dur));
     }
 
     fn invalidate_grid(&mut self) {
@@ -545,16 +590,22 @@ impl RToolsApp {
         if cur_seq == 0 || cur_seq == self.last_consumed_clip_seq {
             return;
         }
-        // Mark this clipboard revision as consumed immediately so it never pops up twice.
-        self.last_consumed_clip_seq = cur_seq;
-        if let Some(text) = win_util::read_clipboard_text()
-            && !text.trim().is_empty()
-        {
-            self.clipboard_payload = Some(text);
-            self.sel_row = 0;
-            self.sel_col = 0;
-            self.apps_expanded = false;
-            self.invalidate_grid();
+        match win_util::read_clipboard_text_checked() {
+            Ok(Some(text)) if !text.trim().is_empty() => {
+                // Mark this clipboard revision as consumed only after reading succeeds.
+                self.last_consumed_clip_seq = cur_seq;
+                self.clipboard_payload = Some(text);
+                self.sel_row = 0;
+                self.sel_col = 0;
+                self.apps_expanded = false;
+                self.invalidate_grid();
+            }
+            Ok(_) => {
+                self.last_consumed_clip_seq = cur_seq;
+            }
+            Err(()) => {
+                // Clipboard temporarily locked by another process; retry on next show.
+            }
         }
     }
 
@@ -633,7 +684,7 @@ impl RToolsApp {
 
         if dp.manifest.is_panel_mode() {
             self.leave_current_plugin();
-            let dark_mode = !matches!(self.settings.appearance, AppearanceMode::Light);
+            let dark_mode = self.effective_dark_mode();
             match PanelSession::spawn(
                 &dp.manifest.id,
                 &dp.manifest.name,
@@ -648,7 +699,7 @@ impl RToolsApp {
                     self.mode = ViewMode::DynamicPlugin(idx);
                     self.sub_query = initial_query.to_string();
                     self.panel_last_query = initial_query.to_string();
-                    self.panel_ui.reset();
+                    self.panel_ui.reset_with_dark_mode(dark_mode);
                     self.panel_session = Some(sess);
                     self.want_focus_input = true;
                 }
@@ -729,6 +780,19 @@ impl RToolsApp {
             } else {
                 i += 1;
             }
+        }
+    }
+
+    /// Stops any host-managed sessions (main window or detached windows) for `plugin_id`.
+    fn stop_plugin_instances(&mut self, plugin_id: &str) {
+        self.close_detached_by_plugin_id(plugin_id);
+        if let ViewMode::DynamicPlugin(idx) = self.mode
+            && self
+                .dynamic_plugins
+                .get(idx)
+                .is_some_and(|dp| dp.manifest.id == plugin_id)
+        {
+            self.leave_current_plugin();
         }
     }
 
@@ -870,7 +934,7 @@ impl RToolsApp {
         );
 
         if dp.manifest.is_panel_mode() {
-            let dark_mode = !matches!(self.settings.appearance, AppearanceMode::Light);
+            let dark_mode = self.effective_dark_mode();
             match PanelSession::spawn(
                 &dp.manifest.id,
                 &dp.manifest.name,
@@ -914,7 +978,7 @@ impl RToolsApp {
                             plugin_dir: dp.dir,
                             plugin_icon: dp.manifest.icon,
                             session,
-                            panel_ui: PanelUiState::new(),
+                            panel_ui: PanelUiState::new_with_dark_mode(dark_mode),
                             sub_query: initial_query.to_string(),
                             last_query: initial_query.to_string(),
                         },
@@ -1298,6 +1362,14 @@ impl RToolsApp {
         // Non-blocking background check for newer RTools releases on GitHub / Cloudflare CDN
         self.settings_view.trigger_update_check(Some(app.waker()));
 
+        // Auto cloud sync on startup when enabled
+        if self.settings.cloud_sync.auto_sync
+            && self.settings.cloud_sync.provider != CloudSyncProvider::Disabled
+        {
+            self.settings_view
+                .trigger_cloud_sync(&self.settings, Some(app.waker()));
+        }
+
         // Lightweight background wakeup timer so idle plugin update checks run reliably even while hidden in tray
         let idle_waker = app.waker();
         std::thread::spawn(move || {
@@ -1367,14 +1439,37 @@ impl RToolsApp {
         }
     }
 
-    fn perform_hide_main(&mut self, app: &mut AppControl<'_>) {
+    fn persist_window_pos_if_dirty(&mut self) {
+        if self.settings.window_place == WindowPlaceMode::RememberLast
+            && self.settings.last_window_pos != self.last_saved_window_pos
+        {
+            self.last_saved_window_pos = self.settings.last_window_pos;
+            let _ = self.settings.save();
+        }
+    }
+
+    fn apply_kill_on_exit_if_needed(&mut self) {
+        if let ViewMode::DynamicPlugin(idx) = self.mode
+            && let Some(dp) = self.dynamic_plugins.get(idx)
+            && self.settings.plugin_config(&dp.manifest.id).kill_on_exit
+        {
+            self.leave_current_plugin();
+        }
+    }
+
+    fn perform_hide_main(&mut self, app: &mut AppControl<'_>, from_blur: bool) {
         self.want_hide_window = false;
         self.pending_force_focus = false;
-        self.hidden_by_blur_at = None;
+        self.pending_blur_recheck_at = None;
+        if !from_blur {
+            self.hidden_by_blur_at = None;
+        }
         self.hidden_at = Some(Instant::now());
         self.fade_in_start = None;
         self.was_window_focused = false;
         self.clear_ephemeral_clipboard_on_hide();
+        self.apply_kill_on_exit_if_needed();
+        self.persist_window_pos_if_dirty();
         if let Some(hwnd) = self.main_hwnd {
             win_util::set_window_alpha(hwnd, 255, true);
         }
@@ -1384,14 +1479,32 @@ impl RToolsApp {
     fn hide_main_in_ui(&mut self, ui: &mut Ui<'_>) {
         self.want_hide_window = false;
         self.pending_force_focus = false;
+        self.pending_blur_recheck_at = None;
         self.hidden_at = Some(Instant::now());
         self.fade_in_start = None;
         self.was_window_focused = false;
         self.clear_ephemeral_clipboard_on_hide();
+        self.apply_kill_on_exit_if_needed();
+        self.persist_window_pos_if_dirty();
         if let Some(hwnd) = self.main_hwnd {
             win_util::set_window_alpha(hwnd, 255, true);
         }
         ui.hide_window();
+    }
+
+    fn run_exit_cleanup(&mut self) {
+        self.persist_window_pos_if_dirty();
+        if self.settings.cloud_sync.auto_sync
+            && self.settings.cloud_sync.provider != CloudSyncProvider::Disabled
+        {
+            let _ = self.settings.save();
+            let cfg = self.settings.cloud_sync.clone();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(db::run_cloud_sync(&cfg));
+            });
+            let _ = rx.recv_timeout(Duration::from_millis(2500));
+        }
     }
 
     fn render_main_detach_button(&mut self, ui: &mut Ui<'_>, waker: Option<Waker>) {
@@ -1806,7 +1919,18 @@ impl RToolsApp {
         self.pending_reposition = false;
         match self.settings.window_place {
             WindowPlaceMode::CursorScreenCenter => {
-                if let Some((mx, my, mw, mh)) = win_util::cursor_monitor_work_area() {
+                if let Some((cx, cy)) = win_util::cursor_pos()
+                    && let Some((target_x, target_y)) = compute_cursor_monitor_center_pos(
+                        cx,
+                        cy,
+                        WINDOW_WIDTH,
+                        &win_util::list_display_monitors(),
+                        ui.monitors(),
+                    )
+                {
+                    ui.set_window_position(target_x, target_y);
+                    self.last_known_pos = Some((target_x, target_y));
+                } else if let Some((mx, my, mw, mh)) = win_util::cursor_monitor_work_area() {
                     let scale = ui
                         .window_monitor()
                         .map(|m| m.scale)
@@ -1837,9 +1961,29 @@ impl RToolsApp {
                 }
             }
             WindowPlaceMode::RememberLast => {
-                if let Some((lx, ly)) = self.settings.last_window_pos {
+                let monitors = ui.monitors();
+                if let Some((lx, ly)) = self.settings.last_window_pos
+                    && (monitors.is_empty()
+                        || is_logical_rect_visible(
+                            lx as f32,
+                            ly as f32,
+                            WINDOW_WIDTH,
+                            self.last_window_height,
+                            monitors,
+                        ))
+                {
                     ui.set_window_position(lx as f32, ly as f32);
                     self.last_known_pos = Some((lx as f32, ly as f32));
+                } else if let Some(m) = monitors
+                    .iter()
+                    .find(|m| m.primary)
+                    .or_else(|| monitors.first())
+                {
+                    let area = m.work_area;
+                    let target_x = area.x + ((area.w - WINDOW_WIDTH) * 0.5).max(16.0);
+                    let target_y = area.y + (area.h * 0.18).clamp(48.0, 220.0);
+                    ui.set_window_position(target_x, target_y);
+                    self.last_known_pos = Some((target_x, target_y));
                 }
             }
         }
@@ -2030,9 +2174,28 @@ impl RToolsApp {
     }
 
     fn reload_dynamic_plugins(&mut self) {
+        let active_dyn_id = match self.mode {
+            ViewMode::DynamicPlugin(idx) => self
+                .dynamic_plugins
+                .get(idx)
+                .map(|dp| dp.manifest.id.clone()),
+            _ => None,
+        };
         self.dynamic_plugins = store::load_installed_dynamic_plugins();
         self.dynamic_tokens = build_dynamic_tokens(&self.dynamic_plugins);
         self.dynamic_version += 1;
+        // Re-bind active main-window dynamic plugin index after reload to prevent stale/OOB index
+        if let Some(pid) = active_dyn_id {
+            if let Some(new_idx) = self
+                .dynamic_plugins
+                .iter()
+                .position(|d| d.manifest.id == pid)
+            {
+                self.mode = ViewMode::DynamicPlugin(new_idx);
+            } else {
+                self.leave_current_plugin();
+            }
+        }
         // Refresh cached plugin metadata in any detached List windows after hot-update
         for dw in &mut self.detached_windows {
             if let DetachedContent::List { plugin, .. } = &mut dw.content
@@ -2205,8 +2368,13 @@ impl RToolsApp {
                     }
                     _ => None,
                 };
-                let sp_id = format!("sp:app:{}", entry.id);
-                let in_sp = settings.super_panel.items.iter().any(|it| it.id == sp_id);
+                let sp_id = sp_kind
+                    .as_ref()
+                    .map(canonical_super_panel_item_id)
+                    .unwrap_or_else(|| format!("sp:app:{}", entry.id));
+                let in_sp = sp_kind
+                    .as_ref()
+                    .is_some_and(|k| contains_super_panel_kind(&settings.super_panel.items, k));
 
                 ui.context_menu(&resp).children(|ui| {
                     let pin_label = if is_pinned {
@@ -2264,8 +2432,9 @@ impl RToolsApp {
                 ..
             } => {
                 let pin_k = format!("plugin:{id}");
-                let sp_id = format!("sp:plugin:{id}");
-                let in_sp = settings.super_panel.items.iter().any(|it| it.id == sp_id);
+                let sp_kind = SuperPanelItemKind::Plugin(id.clone());
+                let sp_id = canonical_super_panel_item_id(&sp_kind);
+                let in_sp = contains_super_panel_kind(&settings.super_panel.items, &sp_kind);
 
                 ui.context_menu(&resp).children(|ui| {
                     if ui
@@ -2365,14 +2534,14 @@ impl RToolsApp {
                     .super_panel
                     .items
                     .iter()
-                    .position(|it| it.id == id)
+                    .position(|it| super_panel_kind_eq(&it.kind, &kind) || it.id == id)
                 {
                     self.settings.super_panel.items.remove(pos);
                     let _ = self.settings.save();
                     self.show_toast(format!("已从超级面板移除「{title}」"));
                 } else {
                     self.settings.super_panel.items.push(SuperPanelItem {
-                        id,
+                        id: canonical_super_panel_item_id(&kind),
                         title: title.clone(),
                         kind,
                     });
@@ -2559,10 +2728,11 @@ impl RToolsApp {
 
     fn show_toast_in(&mut self, detached_win: Option<Window>, msg: impl Into<String>) {
         let m = msg.into();
+        let dur = Self::toast_duration(&m);
         if let Some(win) = detached_win
             && let Some(dw) = self.detached_windows.iter_mut().find(|d| d.window == win)
         {
-            dw.toast = Some((m, Instant::now() + Duration::from_secs(3)));
+            dw.toast = Some((m, Instant::now() + dur));
             return;
         }
         self.show_toast(m);
@@ -2609,16 +2779,27 @@ impl RToolsApp {
         if let Some(entry) = act.install_entry {
             self.install_remote(entry, waker.clone());
         }
-        if let Some(id) = act.uninstall_id {
-            // Shut down any open detached windows for this plugin first so files are not locked
-            self.close_detached_by_plugin_id(&id);
-            match store::uninstall_plugin(&id) {
-                Ok(()) => {
-                    self.reload_dynamic_plugins();
-                    self.show_toast_in(detached_win, format!("已卸载插件 {id}"));
+        if let Some(id) = act.uninstall_id
+            && !self.store_loading
+        {
+            // Shut down any open main/detached sessions for this plugin first, then uninstall
+            // in a background thread so process termination/wait never stalls the UI thread.
+            self.stop_plugin_instances(&id);
+            self.store_loading = true;
+            self.store_status = format!("正在卸载插件 {id}…");
+            let tx = self.store_tx.clone();
+            let wake = waker.clone();
+            let pid = id.clone();
+            std::thread::spawn(move || {
+                let res = store::uninstall_plugin(&pid);
+                let _ = tx.send(StoreBgEvent::PluginUninstalled {
+                    id: pid,
+                    result: res,
+                });
+                if let Some(w) = wake {
+                    w.wake();
                 }
-                Err(e) => self.show_toast_in(detached_win, e),
-            }
+            });
         }
         if !act.batch_install.is_empty() {
             self.batch_install_plugins(act.batch_install, "安装", waker.clone());
@@ -2791,6 +2972,10 @@ impl RToolsApp {
                 self.open_dynamic_plugin(i, "", None);
             }
         }
+        if act.copied_text {
+            self.pending_sync_clip_seq = true;
+            ui.waker().wake();
+        }
         if let Some(m) = act.toast {
             self.show_toast_in(detached_win, m);
         }
@@ -2803,10 +2988,13 @@ impl RToolsApp {
             }
             if let Some(text) = eff.copy_text {
                 ui.copy_text(&text);
-                self.last_consumed_clip_seq = win_util::clipboard_sequence_number();
+                self.pending_sync_clip_seq = true;
+                ui.waker().wake();
             }
-            if let Some(url) = eff.open_url {
-                let _ = win_util::shell_open(&url);
+            if let Some(url) = eff.open_url
+                && let Err(e) = win_util::shell_open_url_safe(&url)
+            {
+                self.show_toast(e);
             }
             if let Some(path) = eff.reveal_path {
                 let _ = win_util::reveal_in_explorer(&path);
@@ -2816,11 +3004,7 @@ impl RToolsApp {
                 self.panel_last_query = sq;
             }
             if eff.toggle_theme {
-                self.settings.appearance = match self.settings.appearance {
-                    AppearanceMode::Light => AppearanceMode::Dark,
-                    _ => AppearanceMode::Light,
-                };
-                let _ = self.settings.save();
+                self.toggle_appearance_mode();
             }
             if eff.close_plugin {
                 self.leave_current_plugin();
@@ -2928,10 +3112,13 @@ impl RToolsApp {
                 Ok(resp) => {
                     if let Some(c) = resp.copy_text {
                         ui.copy_text(&c);
-                        self.last_consumed_clip_seq = win_util::clipboard_sequence_number();
+                        self.pending_sync_clip_seq = true;
+                        ui.waker().wake();
                     }
-                    if let Some(u) = resp.open_url {
-                        let _ = win_util::shell_open(&u);
+                    if let Some(u) = resp.open_url
+                        && let Err(e) = win_util::shell_open_url_safe(&u)
+                    {
+                        self.show_toast(e);
                     }
                     if let Some(m) = resp.message {
                         self.show_toast(m);
@@ -3013,10 +3200,6 @@ impl RToolsApp {
             let mut input_press_origin = self.detached_windows[win_idx].input_press_origin;
             let mut want_focus = self.detached_windows[win_idx].want_focus;
             let is_maximized = ui.window_maximized();
-            let toast_msg = self.detached_windows[win_idx]
-                .toast
-                .as_ref()
-                .map(|(m, _)| m.clone());
 
             ui.column()
                 .fill()
@@ -3151,10 +3334,20 @@ impl RToolsApp {
                         }
                     }
 
+                    let toast_msg = self
+                        .detached_windows
+                        .iter()
+                        .find(|d| d.window == cur_win)
+                        .and_then(|d| d.toast.as_ref().map(|(m, _)| m.clone()));
                     if let Some(ref msg) = toast_msg {
+                        let is_err = msg.starts_with('✗') || msg.contains("失败") || msg.contains("错误");
                         ui.separator();
                         ui.row().w_fill().px(14).py(6).bg_muted().children(|ui| {
-                            ui.text(msg).text_sm().font_medium();
+                            if is_err {
+                                ui.text(msg).text_sm().font_medium().text_color(t.danger);
+                            } else {
+                                ui.text(msg).text_sm().font_medium();
+                            }
                         });
                     }
                 });
@@ -3201,8 +3394,10 @@ impl RToolsApp {
                             ui.copy_text(&text);
                             copied_clip = true;
                         }
-                        if let Some(url) = eff.open_url {
-                            let _ = win_util::shell_open(&url);
+                        if let Some(url) = eff.open_url
+                            && let Err(e) = win_util::shell_open_url_safe(&url)
+                        {
+                            dw.toast = Some((e, Instant::now() + Self::toast_duration("✗")));
                         }
                         if let Some(path) = eff.reveal_path {
                             let _ = win_util::reveal_in_explorer(&path);
@@ -3250,8 +3445,13 @@ impl RToolsApp {
                                         ui.copy_text(&c);
                                         copied_clip = true;
                                     }
-                                    if let Some(u) = resp.open_url {
-                                        let _ = win_util::shell_open(&u);
+                                    if let Some(u) = resp.open_url
+                                        && let Err(e) = win_util::shell_open_url_safe(&u)
+                                    {
+                                        dw.toast = Some((
+                                            e,
+                                            Instant::now() + Self::toast_duration("✗"),
+                                        ));
                                     }
                                     if let Some(m) = resp.message {
                                         dw.toast =
@@ -3510,8 +3710,13 @@ impl RToolsApp {
                                                 ui.copy_text(&c);
                                                 copied_clip = true;
                                             }
-                                            if let Some(u) = resp.open_url {
-                                                let _ = win_util::shell_open(&u);
+                                            if let Some(u) = resp.open_url
+                                                && let Err(e) = win_util::shell_open_url_safe(&u)
+                                            {
+                                                dw.toast = Some((
+                                                    e,
+                                                    Instant::now() + Self::toast_duration("✗"),
+                                                ));
                                             }
                                             if let Some(m) = resp.message {
                                                 dw.toast = Some((
@@ -3541,14 +3746,11 @@ impl RToolsApp {
         }
 
         if copied_clip {
-            self.last_consumed_clip_seq = win_util::clipboard_sequence_number();
+            self.pending_sync_clip_seq = true;
+            ui.waker().wake();
         }
         if toggle_theme_req {
-            self.settings.appearance = match self.settings.appearance {
-                AppearanceMode::Light => AppearanceMode::Dark,
-                _ => AppearanceMode::Light,
-            };
-            let _ = self.settings.save();
+            self.toggle_appearance_mode();
         }
         if close_me {
             let removed = self.detached_windows.remove(win_idx);
@@ -3648,10 +3850,17 @@ impl App for RToolsApp {
             removed.shutdown();
             return true;
         }
+        if window == Window::MAIN {
+            self.run_exit_cleanup();
+        }
         true
     }
 
     fn update(&mut self, app: &mut AppControl<'_>) {
+        if self.pending_sync_clip_seq {
+            self.pending_sync_clip_seq = false;
+            self.last_consumed_clip_seq = win_util::clipboard_sequence_number();
+        }
         self.init_desktop_integrations(app);
         self.app_index.poll_auto_refresh(Some(app.waker()));
 
@@ -3756,9 +3965,15 @@ impl App for RToolsApp {
         }
 
         if let Some(sync_msg) = self.settings_view.poll(&mut self.settings) {
-            self.show_toast(sync_msg);
+            let host_dw = self
+                .detached_windows
+                .iter()
+                .find(|d| matches!(d.content, DetachedContent::HostCenter { .. }))
+                .map(|d| d.window);
+            self.show_toast_in(host_dw, sync_msg);
         }
         if self.settings_view.want_quit_for_update {
+            self.run_exit_cleanup();
             app.quit();
             return;
         }
@@ -3821,8 +4036,7 @@ impl App for RToolsApp {
                 "toggle" => tray_toggle = true,
                 "super_panel" => {
                     let (cx, cy) = win_util::cursor_pos().unwrap_or((600, 400));
-                    let fg = win_util::foreground_process_name();
-                    self.open_super_panel_at(app, cx, cy, fg);
+                    self.open_super_panel_at(app, cx, cy, None);
                 }
                 "float_ball" => {
                     self.settings.float_ball_enabled = !self.settings.float_ball_enabled;
@@ -3844,13 +4058,10 @@ impl App for RToolsApp {
                     self.show_toast("正在重新扫描系统与已安装应用…");
                 }
                 "theme" => {
-                    self.settings.appearance = match self.settings.appearance {
-                        AppearanceMode::Light => AppearanceMode::Dark,
-                        _ => AppearanceMode::Light,
-                    };
-                    let _ = self.settings.save();
+                    self.toggle_appearance_mode();
                 }
                 "quit" => {
+                    self.run_exit_cleanup();
                     app.quit();
                     return;
                 }
@@ -3880,7 +4091,7 @@ impl App for RToolsApp {
             self.prepare_show_main(app);
         } else if hotkey_toggle {
             if main_visible && (main_foreground || just_shown) {
-                self.perform_hide_main(app);
+                self.perform_hide_main(app, false);
             } else {
                 self.prepare_show_main(app);
             }
@@ -3891,13 +4102,13 @@ impl App for RToolsApp {
                 .is_some_and(|t| t.elapsed() < Duration::from_millis(350));
             if !just_blurred {
                 if main_visible {
-                    self.perform_hide_main(app);
+                    self.perform_hide_main(app, false);
                 } else {
                     self.prepare_show_main(app);
                 }
             }
         } else if self.want_hide_window {
-            self.perform_hide_main(app);
+            self.perform_hide_main(app, false);
         }
 
         // React immediately to Windows EVENT_SYSTEM_FOREGROUND changes (e.g. clicking desktop
@@ -3910,9 +4121,21 @@ impl App for RToolsApp {
         let main_still_visible =
             app.is_window_visible(Window::MAIN) && !app.is_window_minimized(Window::MAIN);
         if main_still_visible && !show_and_focus && !hotkey_toggle && !tray_toggle {
-            let _ = self.check_main_blur_auto_hide(None, fg_changed);
+            if let Some(wait) = self.check_main_blur_auto_hide(None, fg_changed) {
+                let now = Instant::now();
+                if self.pending_blur_recheck_at.is_none_or(|t| now >= t) {
+                    self.pending_blur_recheck_at = Some(now + wait);
+                    let waker = app.waker();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(wait);
+                        waker.wake();
+                    });
+                }
+            } else {
+                self.pending_blur_recheck_at = None;
+            }
             if self.want_hide_window {
-                self.perform_hide_main(app);
+                self.perform_hide_main(app, true);
             }
         }
 
@@ -3973,9 +4196,13 @@ impl App for RToolsApp {
                     self.store_progress = None;
                     let name = dp.manifest.name.clone();
                     let ver = dp.manifest.version.clone();
+                    let had_running_old = store::has_stale_old_binary(&dp.dir);
                     self.reload_dynamic_plugins();
-                    self.store_status =
-                        format!("✓ 插件 {name} (v{ver}) 已安装/更新，可直接搜索关键词使用");
+                    self.store_status = if had_running_old {
+                        format!("✓ 插件 {name} (v{ver}) 已更新（当前运行中的旧窗口重开后生效）")
+                    } else {
+                        format!("✓ 插件 {name} (v{ver}) 已安装/更新，可直接搜索关键词使用")
+                    };
                     let host_dw = self
                         .detached_windows
                         .iter()
@@ -3993,6 +4220,24 @@ impl App for RToolsApp {
                         .find(|d| matches!(d.content, DetachedContent::HostCenter { .. }))
                         .map(|d| d.window);
                     self.show_toast_in(host_dw, e);
+                }
+                StoreBgEvent::PluginUninstalled { id, result } => {
+                    self.store_loading = false;
+                    match result {
+                        Ok(()) => {
+                            self.reload_dynamic_plugins();
+                            self.store_status = format!("✓ 已卸载插件 {id}");
+                        }
+                        Err(e) => {
+                            self.store_status = format!("✗ {e}");
+                        }
+                    }
+                    let host_dw = self
+                        .detached_windows
+                        .iter()
+                        .find(|d| matches!(d.content, DetachedContent::HostCenter { .. }))
+                        .map(|d| d.window);
+                    self.show_toast_in(host_dw, self.store_status.clone());
                 }
                 StoreBgEvent::BatchFinished {
                     action_label,
@@ -4023,7 +4268,7 @@ impl App for RToolsApp {
         }
 
         if self.want_hide_window {
-            self.perform_hide_main(app);
+            self.perform_hide_main(app, false);
         }
     }
 
@@ -4048,14 +4293,13 @@ impl App for RToolsApp {
             }
             if act.open_super_panel {
                 let (cx, cy) = win_util::cursor_pos().unwrap_or((600, 400));
-                let fg = win_util::foreground_process_name();
-                self.want_open_super_panel = Some((cx, cy, fg));
+                self.want_open_super_panel = Some((cx, cy, None));
                 ui.waker().wake();
             }
             return;
         }
 
-        if ui.window() == super_panel_window() {
+        if cur_win == super_panel_window() {
             let hwnd = extract_hwnd(ui);
             let waker = Some(ui.waker());
             let act = self.super_panel.render(
@@ -4069,8 +4313,16 @@ impl App for RToolsApp {
             if act.settings_changed {
                 self.want_sync_mouse_hook = true;
             }
+            if act.copied_text {
+                self.pending_sync_clip_seq = true;
+                ui.waker().wake();
+            }
             if let Some(m) = act.toast {
-                self.show_toast(m);
+                // Only surface Super Panel errors/notices to the main window when main is visible
+                // (otherwise routine copy/pin confirmations stay inside Super Panel).
+                if !act.hide_panel || m.starts_with('✗') || m.contains("失败") {
+                    self.show_toast(m);
+                }
             }
             if let Some(pid) = act.launch_plugin_id {
                 self.want_open_plugin_from_panel = Some(pid);
@@ -4088,6 +4340,11 @@ impl App for RToolsApp {
             return;
         }
 
+        // Guard against closed/unregistered secondary windows falling through into Window::MAIN
+        if cur_win != Window::MAIN {
+            return;
+        }
+
         if self.applied_accent != self.settings.accent {
             self.applied_accent = self.settings.accent;
             ui.set_themes(
@@ -4099,6 +4356,7 @@ impl App for RToolsApp {
             self.applied_appearance = self.settings.appearance;
             ui.set_appearance(to_cpui_appearance(self.settings.appearance));
         }
+        self.last_known_ui_dark = ui.theme().is_dark();
 
         if self.main_hwnd.is_none()
             && let Some(hwnd) = extract_hwnd(ui)
@@ -4324,10 +4582,13 @@ impl App for RToolsApp {
                     Ok(resp) => {
                         if let Some(c) = resp.copy_text {
                             ui.copy_text(&c);
-                            self.last_consumed_clip_seq = win_util::clipboard_sequence_number();
+                            self.pending_sync_clip_seq = true;
+                            ui.waker().wake();
                         }
-                        if let Some(u) = resp.open_url {
-                            let _ = win_util::shell_open(&u);
+                        if let Some(u) = resp.open_url
+                            && let Err(e) = win_util::shell_open_url_safe(&u)
+                        {
+                            self.show_toast(e);
                         }
                         if let Some(m) = resp.message {
                             self.show_toast(m);
@@ -4560,21 +4821,22 @@ impl App for RToolsApp {
                                         self.app_index.trigger_rescan(waker.clone());
                                         self.show_toast("正在重新扫描系统与已安装应用…");
                                     }
-                                    let theme_label = match self.settings.appearance {
-                                        AppearanceMode::Light => "切换深色外观",
-                                        _ => "切换浅色外观",
+                                    let theme_label = if self.effective_dark_mode() {
+                                        "切换浅色外观"
+                                    } else {
+                                        "切换深色外观"
                                     };
                                     if ui.menu_item(theme_label).icon(IconName::Sun).clicked() {
-                                        self.settings.appearance = match self.settings.appearance {
-                                            AppearanceMode::Light => AppearanceMode::Dark,
-                                            _ => AppearanceMode::Light,
-                                        };
-                                        let _ = self.settings.save();
+                                        self.toggle_appearance_mode();
                                     }
                                 });
                         }
                         ViewMode::DynamicPlugin(idx) => {
-                            let name = self.dynamic_plugins[idx].manifest.name.clone();
+                            let Some(dp) = self.dynamic_plugins.get(idx) else {
+                                self.leave_current_plugin();
+                                return;
+                            };
+                            let name = dp.manifest.name.clone();
                             let back_resp = ui
                                 .button("")
                                 .icon(IconName::ArrowLeft)

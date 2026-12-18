@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -366,9 +366,10 @@ pub enum HostToPanelMsg {
 enum PanelBackend {
     Native {
         child: Option<Child>,
-        stdin: Option<ChildStdin>,
+        stdin_tx: Option<SyncSender<String>>,
         rx: Receiver<PanelToHostMsg>,
         reader_thread: Option<JoinHandle<()>>,
+        writer_thread: Option<JoinHandle<()>>,
     },
     Wasm {
         tx: Option<Sender<HostToPanelMsg>>,
@@ -387,6 +388,7 @@ pub struct PanelSession {
     pub plugin_id: String,
     pub plugin_name: String,
     backend: PanelBackend,
+    closing: bool,
     pub view: Option<PanelView>,
     pub exited: bool,
     pub last_error: Option<String>,
@@ -507,6 +509,7 @@ impl PanelSession {
                     rx: resp_rx,
                     worker_thread,
                 },
+                closing: false,
                 view: initial_view,
                 exited: false,
                 last_error: None,
@@ -538,6 +541,19 @@ impl PanelSession {
             .stdout
             .take()
             .ok_or_else(|| "无法打开插件标准输出管道".to_string())?;
+
+        let (stdin_tx, stdin_rx) = mpsc::sync_channel::<String>(64);
+        let writer_thread = thread::Builder::new()
+            .name(format!("rtools-panel-w-{plugin_id}"))
+            .spawn(move || {
+                let mut stdin = stdin;
+                while let Ok(json) = stdin_rx.recv() {
+                    if writeln!(stdin, "{json}").is_err() || stdin.flush().is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok();
 
         let (tx, rx): (Sender<PanelToHostMsg>, Receiver<PanelToHostMsg>) = mpsc::channel();
         let reader_thread = thread::Builder::new()
@@ -577,10 +593,12 @@ impl PanelSession {
             plugin_name: plugin_name.to_string(),
             backend: PanelBackend::Native {
                 child: Some(child),
-                stdin: Some(stdin),
+                stdin_tx: Some(stdin_tx),
                 rx,
                 reader_thread,
+                writer_thread,
             },
+            closing: false,
             view: None,
             exited: false,
             last_error: None,
@@ -598,12 +616,19 @@ impl PanelSession {
             return;
         }
         match &mut self.backend {
-            PanelBackend::Native { stdin, .. } => {
-                if let Some(stdin) = stdin
+            PanelBackend::Native { stdin_tx, .. } => {
+                if let Some(tx) = stdin_tx
                     && let Ok(json) = serde_json::to_string(msg)
-                    && (writeln!(stdin, "{json}").is_err() || stdin.flush().is_err())
                 {
-                    self.exited = true;
+                    match tx.try_send(json) {
+                        Ok(()) => {}
+                        Err(mpsc::TrySendError::Full(_)) => {
+                            // Never block UI thread if plugin stdin is stalled
+                        }
+                        Err(mpsc::TrySendError::Disconnected(_)) => {
+                            self.exited = true;
+                        }
+                    }
                 }
             }
             PanelBackend::Wasm { tx, .. } => {
@@ -633,12 +658,12 @@ impl PanelSession {
                         PanelToHostMsg::Unknown => {}
                     }
                 }
-                if !self.exited
-                    && let Some(child) = child
-                    && let Ok(Some(status)) = child.try_wait()
+                if let Some(ch) = child.as_mut()
+                    && let Ok(Some(status)) = ch.try_wait()
                 {
+                    *child = None;
                     self.exited = true;
-                    if !status.success() && self.view.is_none() {
+                    if !self.closing && !status.success() {
                         self.last_error = Some(format!(
                             "插件 {} 意外退出 ({status})",
                             self.plugin_name
@@ -670,39 +695,56 @@ impl PanelSession {
         effects
     }
 
-    /// Gracefully terminates the plugin process (sending `Exit` first so plugins like
-    /// `pulse-search` can cleanly disconnect named pipes before exiting).
+    /// Gracefully terminates the plugin process without ever blocking the UI thread.
+    /// Sends `Exit` asynchronously and hands off child reaping / thread cleanup to a
+    /// short-lived background cleanup thread.
     pub fn shutdown(&mut self) {
         if !self.exited {
             self.send(&HostToPanelMsg::Exit);
         }
+        self.closing = true;
         self.exited = true;
         match &mut self.backend {
             PanelBackend::Native {
                 child,
-                stdin,
+                stdin_tx,
                 reader_thread,
+                writer_thread,
                 ..
             } => {
-                stdin.take(); // Close stdin -> EOF
-                if let Some(mut child) = child.take() {
-                    let deadline = Instant::now() + Duration::from_millis(260);
-                    loop {
-                        match child.try_wait() {
-                            Ok(Some(_)) => break,
-                            Ok(None) if Instant::now() < deadline => {
-                                thread::sleep(Duration::from_millis(12));
+                let stdin_tx = stdin_tx.take();
+                let child = child.take();
+                let reader_thread = reader_thread.take();
+                let writer_thread = writer_thread.take();
+                if stdin_tx.is_some()
+                    || child.is_some()
+                    || reader_thread.is_some()
+                    || writer_thread.is_some()
+                {
+                    let _ = thread::Builder::new()
+                        .name("rtools-panel-cleanup".to_string())
+                        .spawn(move || {
+                            // Dropping stdin_tx signals the writer thread to drain Exit and close stdin (EOF).
+                            drop(stdin_tx);
+                            if let Some(mut child) = child {
+                                let deadline = Instant::now() + Duration::from_millis(150);
+                                loop {
+                                    match child.try_wait() {
+                                        Ok(Some(_)) => break,
+                                        Ok(None) if Instant::now() < deadline => {
+                                            thread::sleep(Duration::from_millis(10));
+                                        }
+                                        _ => {
+                                            let _ = child.kill();
+                                            let _ = child.wait();
+                                            break;
+                                        }
+                                    }
+                                }
                             }
-                            _ => {
-                                let _ = child.kill();
-                                let _ = child.wait();
-                                break;
-                            }
-                        }
-                    }
-                }
-                if let Some(t) = reader_thread.take() {
-                    let _ = t.join();
+                            drop(writer_thread);
+                            drop(reader_thread);
+                        });
                 }
             }
             PanelBackend::Wasm {
@@ -710,9 +752,17 @@ impl PanelSession {
                 worker_thread,
                 ..
             } => {
-                tx.take();
-                if let Some(t) = worker_thread.take() {
-                    let _ = t.join();
+                let tx = tx.take();
+                let worker_thread = worker_thread.take();
+                if tx.is_some() || worker_thread.is_some() {
+                    let _ = thread::Builder::new()
+                        .name("rtools-wasm-cleanup".to_string())
+                        .spawn(move || {
+                            drop(tx);
+                            if let Some(t) = worker_thread {
+                                let _ = t.join();
+                            }
+                        });
                 }
             }
         }

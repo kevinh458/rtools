@@ -3,9 +3,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
 
 /// Standard revisioned document stored in `PluginDb`.
 /// Designed with `_id`, `_rev`, `updated_at`, and `_deleted` tombstones so future
@@ -73,25 +78,37 @@ impl CloudSyncProvider {
     }
 }
 
+/// Lenient deserializer helper: falls back to `T::default()` if a field has an unknown enum
+/// variant or incompatible type (e.g. configs written by a newer/older version), preserving
+/// all other fields in the enclosing struct.
+pub(crate) fn deserialize_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let v = Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(v).unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudSyncConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub provider: CloudSyncProvider,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub endpoint: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub bucket_or_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub username_or_key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub secret_or_token: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub auto_sync: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub encrypt_before_upload: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub last_sync_at: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub device_id: String,
 }
 
@@ -203,9 +220,20 @@ impl PluginDb {
                 error: Some("DB lock poisoned".to_string()),
             };
         };
-        let ns = load_namespace_locked(&mut cache, &self.namespace);
+        let ns = match load_namespace_locked(&mut cache, &self.namespace) {
+            Ok(ns) => ns,
+            Err(e) => {
+                return DbPutResult {
+                    id: id.to_string(),
+                    ok: false,
+                    rev: None,
+                    error: Some(e),
+                };
+            }
+        };
 
-        let next_seq = if let Some(existing) = ns.docs.get(id) {
+        let prev = ns.docs.get(id).cloned();
+        let next_seq = if let Some(existing) = prev.as_ref() {
             if let Some(exp) = expected_rev
                 && !existing.deleted
                 && existing.rev != exp
@@ -244,24 +272,48 @@ impl PluginDb {
                 rev: Some(rev),
                 error: None,
             },
-            Err(e) => DbPutResult {
-                id: id.to_string(),
-                ok: false,
-                rev: None,
-                error: Some(e),
-            },
+            Err(e) => {
+                // Roll back in-memory state so cache and disk never diverge.
+                match prev {
+                    Some(old) => {
+                        ns.docs.insert(id.to_string(), old);
+                    }
+                    None => {
+                        ns.docs.remove(id);
+                    }
+                }
+                DbPutResult {
+                    id: id.to_string(),
+                    ok: false,
+                    rev: None,
+                    error: Some(e),
+                }
+            }
         }
     }
 
     /// Fetches a document by `id`. Returns `None` if missing or soft-deleted.
     pub fn get(&self, id: &str) -> Option<DbDoc> {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
         let mut cache = db_cache().lock().ok()?;
-        let ns = load_namespace_locked(&mut cache, &self.namespace);
+        let ns = load_namespace_locked(&mut cache, &self.namespace).ok()?;
         ns.docs.get(id).filter(|d| !d.deleted).cloned()
     }
 
     /// Soft-deletes a document by `id`, marking `_deleted = true` for cloud sync.
     pub fn remove(&self, id: &str) -> DbPutResult {
+        let id = id.trim();
+        if id.is_empty() {
+            return DbPutResult {
+                id: String::new(),
+                ok: false,
+                rev: None,
+                error: Some("Document _id cannot be empty".to_string()),
+            };
+        }
         let Ok(mut cache) = db_cache().lock() else {
             return DbPutResult {
                 id: id.to_string(),
@@ -270,7 +322,17 @@ impl PluginDb {
                 error: Some("DB lock poisoned".to_string()),
             };
         };
-        let ns = load_namespace_locked(&mut cache, &self.namespace);
+        let ns = match load_namespace_locked(&mut cache, &self.namespace) {
+            Ok(ns) => ns,
+            Err(e) => {
+                return DbPutResult {
+                    id: id.to_string(),
+                    ok: false,
+                    rev: None,
+                    error: Some(e),
+                };
+            }
+        };
         let Some(existing) = ns.docs.get(id).cloned() else {
             return DbPutResult {
                 id: id.to_string(),
@@ -297,12 +359,15 @@ impl PluginDb {
                 rev: Some(rev),
                 error: None,
             },
-            Err(e) => DbPutResult {
-                id: id.to_string(),
-                ok: false,
-                rev: None,
-                error: Some(e),
-            },
+            Err(e) => {
+                ns.docs.insert(id.to_string(), existing);
+                DbPutResult {
+                    id: id.to_string(),
+                    ok: false,
+                    rev: None,
+                    error: Some(e),
+                }
+            }
         }
     }
 
@@ -311,7 +376,9 @@ impl PluginDb {
         let Ok(mut cache) = db_cache().lock() else {
             return Vec::new();
         };
-        let ns = load_namespace_locked(&mut cache, &self.namespace);
+        let Ok(ns) = load_namespace_locked(&mut cache, &self.namespace) else {
+            return Vec::new();
+        };
         ns.docs
             .values()
             .filter(|d| !d.deleted)
@@ -325,9 +392,13 @@ impl PluginDb {
         let Ok(mut cache) = db_cache().lock() else {
             return Vec::new();
         };
-        let ns = load_namespace_locked(&mut cache, &self.namespace);
+        let Ok(ns) = load_namespace_locked(&mut cache, &self.namespace) else {
+            return Vec::new();
+        };
         ids.iter()
-            .filter_map(|id| ns.docs.get(*id))
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .filter_map(|id| ns.docs.get(id))
             .filter(|d| !d.deleted)
             .cloned()
             .collect()
@@ -452,7 +523,8 @@ pub fn merge_sync_bundle(bundle: &SyncBundle) -> Result<SyncMergeReport, String>
 
     for (ns_name, remote_docs) in &bundle.namespaces {
         let safe = sanitize_namespace(ns_name);
-        let ns = load_namespace_locked(&mut cache, &safe);
+        let ns = load_namespace_locked(&mut cache, &safe)?;
+        let prev_docs = ns.docs.clone();
         let mut changed = false;
 
         for rdoc in remote_docs {
@@ -490,8 +562,11 @@ pub fn merge_sync_bundle(bundle: &SyncBundle) -> Result<SyncMergeReport, String>
         }
 
         if changed {
+            if let Err(e) = persist_namespace(ns) {
+                ns.docs = prev_docs;
+                return Err(e);
+            }
             report.namespaces_touched += 1;
-            persist_namespace(ns)?;
         }
     }
 
@@ -513,6 +588,31 @@ pub fn import_backup_from_file(path: &PathBuf) -> Result<SyncMergeReport, String
     let bundle: SyncBundle =
         serde_json::from_str(&raw).map_err(|e| format!("解析备份文件失败: {e}"))?;
     merge_sync_bundle(&bundle)
+}
+
+/// Maximum remote sync bundle payload size read on GET (64 MiB).
+const MAX_SYNC_BODY_BYTES: u64 = 64 * 1024 * 1024;
+
+fn ensure_webdav_parent_dirs(endpoint: &str, path: &str, auth_header: Option<&str>) {
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() <= 1 {
+        return;
+    }
+    let mut cur = endpoint.to_string();
+    for seg in &segments[..segments.len() - 1] {
+        cur.push('/');
+        cur.push_str(seg);
+        let mut req = ureq::request("MKCOL", &cur).timeout(std::time::Duration::from_secs(10));
+        if let Some(h) = auth_header {
+            req = req.set("Authorization", h);
+        }
+        match req.call() {
+            Ok(_) => {}
+            // 201 Created, 405 Method Not Allowed (already exists), 301/302 Redirect
+            Err(ureq::Error::Status(201 | 301 | 302 | 405, _)) => {}
+            Err(_) => {}
+        }
+    }
 }
 
 /// Executes a bidirectional cloud sync for WebDAV or Custom HTTP endpoints.
@@ -541,16 +641,32 @@ pub fn run_cloud_sync(cfg: &CloudSyncConfig) -> Result<String, String> {
             }
             let merge_msg = match get_req.call() {
                 Ok(resp) => {
-                    if let Ok(body) = resp.into_string()
-                        && let Ok(remote_bundle) = serde_json::from_str::<SyncBundle>(&body)
-                    {
+                    let mut raw_bytes = Vec::new();
+                    resp.into_reader()
+                        .take(MAX_SYNC_BODY_BYTES + 1)
+                        .read_to_end(&mut raw_bytes)
+                        .map_err(|e| format!("读取远端同步数据失败，已中止上传以防覆盖云端数据: {e}"))?;
+                    if raw_bytes.len() as u64 > MAX_SYNC_BODY_BYTES {
+                        return Err(
+                            "远端同步文件超过 64 MiB 上限，已中止上传以防覆盖云端数据".to_string()
+                        );
+                    }
+                    let body = String::from_utf8(raw_bytes).map_err(|e| {
+                        format!("远端同步文件格式异常或已损坏，已中止上传以防覆盖云端数据: {e}")
+                    })?;
+                    if body.trim().is_empty() {
+                        "远端为空，跳过合并".to_string()
+                    } else {
+                        let remote_bundle = serde_json::from_str::<SyncBundle>(&body).map_err(|e| {
+                            format!(
+                                "远端同步文件格式异常或已损坏，已中止上传以防覆盖云端数据: {e}"
+                            )
+                        })?;
                         let rep = merge_sync_bundle(&remote_bundle)?;
                         format!(
                             "拉取合并(+{} / ~{} / -{})",
                             rep.docs_added, rep.docs_updated, rep.docs_deleted
                         )
-                    } else {
-                        "远端为空，跳过合并".to_string()
                     }
                 }
                 Err(ureq::Error::Status(404, _)) => "首次同步，将在远端创建数据文件".to_string(),
@@ -562,15 +678,30 @@ pub fn run_cloud_sync(cfg: &CloudSyncConfig) -> Result<String, String> {
             let total_docs: usize = merged.namespaces.values().map(|v| v.len()).sum();
             let payload = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
 
-            let mut put_req = ureq::put(&full_url)
-                .timeout(std::time::Duration::from_secs(20))
-                .set("Content-Type", "application/json; charset=utf-8");
-            if let Some(ref h) = auth_header {
-                put_req = put_req.set("Authorization", h);
+            if cfg.provider == CloudSyncProvider::WebDav {
+                ensure_webdav_parent_dirs(endpoint, path, auth_header.as_deref());
             }
-            put_req
-                .send_string(&payload)
-                .map_err(|e| format!("上传同步数据失败: {e}"))?;
+
+            let send_put = || {
+                let mut put_req = ureq::put(&full_url)
+                    .timeout(std::time::Duration::from_secs(20))
+                    .set("Content-Type", "application/json; charset=utf-8");
+                if let Some(ref h) = auth_header {
+                    put_req = put_req.set("Authorization", h);
+                }
+                put_req.send_string(&payload)
+            };
+
+            match send_put() {
+                Ok(_) => {}
+                Err(ureq::Error::Status(409, _))
+                    if cfg.provider == CloudSyncProvider::WebDav =>
+                {
+                    ensure_webdav_parent_dirs(endpoint, path, auth_header.as_deref());
+                    send_put().map_err(|e| format!("上传同步数据失败: {e}"))?;
+                }
+                Err(e) => return Err(format!("上传同步数据失败: {e}")),
+            }
 
             Ok(format!("✓ 同步完成：{merge_msg}，已上传 {total_docs} 条文档"))
         }
@@ -638,34 +769,89 @@ fn preload_all_disk_namespaces() {
 fn load_namespace_locked<'a>(
     cache: &'a mut BTreeMap<String, NamespaceFile>,
     namespace: &str,
-) -> &'a mut NamespaceFile {
+) -> Result<&'a mut NamespaceFile, String> {
     let key = sanitize_namespace(namespace);
     if !cache.contains_key(&key) {
         let path = db_root_dir().join(format!("{key}.json"));
-        let loaded = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<NamespaceFile>(&s).ok())
-            .unwrap_or_else(|| NamespaceFile {
+        let loaded = match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                if raw.trim().is_empty() {
+                    NamespaceFile {
+                        schema_version: 1,
+                        namespace: key.clone(),
+                        docs: BTreeMap::new(),
+                    }
+                } else {
+                    match serde_json::from_str::<NamespaceFile>(&raw) {
+                        Ok(parsed) => parsed,
+                        Err(err) => {
+                            let backup =
+                                db_root_dir().join(format!("{key}.json.corrupt.{}", now_ms()));
+                            let _ = std::fs::copy(&path, &backup);
+                            eprintln!(
+                                "[RTools][db] 命名空间 {key} 数据文件损坏，已备份至 {}: {err}",
+                                backup.display()
+                            );
+                            NamespaceFile {
+                                schema_version: 1,
+                                namespace: key.clone(),
+                                docs: BTreeMap::new(),
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => NamespaceFile {
                 schema_version: 1,
                 namespace: key.clone(),
                 docs: BTreeMap::new(),
-            });
+            },
+            Err(e) => {
+                // Do not cache an empty namespace on transient I/O errors so a subsequent write
+                // cannot overwrite the real file on disk with empty data.
+                return Err(format!("读取数据库文件 {key}.json 失败: {e}"));
+            }
+        };
         cache.insert(key.clone(), loaded);
     }
-    cache.get_mut(&key).expect("just inserted")
+    Ok(cache.get_mut(&key).expect("just inserted"))
+}
+
+fn encode_wide_null(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), String> {
+    let src_w = encode_wide_null(src);
+    let dst_w = encode_wide_null(dst);
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_file(src);
+        Err(format!("提交数据库文件失败: {err}"))
+    }
 }
 
 fn persist_namespace(ns: &NamespaceFile) -> Result<(), String> {
     let path = db_root_dir().join(format!("{}.json", ns.namespace));
-    let tmp = db_root_dir().join(format!("{}.json.tmp", ns.namespace));
+    let tmp = db_root_dir().join(format!("{}.json.{}.tmp", ns.namespace, std::process::id()));
     let content = serde_json::to_string_pretty(ns).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, content).map_err(|e| format!("写入数据库临时文件失败: {e}"))?;
-    std::fs::rename(&tmp, &path)
-        .or_else(|_| {
-            let _ = std::fs::remove_file(&path);
-            std::fs::rename(&tmp, &path)
-        })
-        .map_err(|e| format!("提交数据库文件失败: {e}"))
+    if let Err(e) = std::fs::write(&tmp, content) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入数据库临时文件失败: {e}"));
+    }
+    atomic_replace_file(&tmp, &path)
 }
 
 fn sanitize_namespace(raw: &str) -> String {
@@ -757,5 +943,61 @@ mod tests {
 
         // Cleanup test file
         let _ = std::fs::remove_file(db_root_dir().join(format!("{ns}.json")));
+    }
+
+    #[test]
+    fn db_trim_consistency_across_crud() {
+        let ns = format!("test_trim_{}_{}", std::process::id(), now_ms());
+        let db = PluginDb::new(&ns);
+
+        let put_res = db.put("  trimmed_key  ", json!({"v": 42}), None);
+        assert!(put_res.ok);
+        assert_eq!(put_res.id, "trimmed_key");
+
+        // get / docs_by_ids / remove must trim identically to put
+        assert_eq!(db.get("  trimmed_key ").unwrap().data["v"], 42);
+        assert_eq!(db.get("trimmed_key").unwrap().data["v"], 42);
+        let batch = db.docs_by_ids(&["  trimmed_key\t", "   ", "missing"]);
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, "trimmed_key");
+
+        let del_res = db.remove("\ttrimmed_key  ");
+        assert!(del_res.ok);
+        assert!(db.get("trimmed_key").is_none());
+
+        let _ = std::fs::remove_file(db_root_dir().join(format!("{ns}.json")));
+    }
+
+    #[test]
+    fn db_put_and_remove_rollback_on_persist_failure() {
+        let ns = format!("test_rollback_{}_{}", std::process::id(), now_ms());
+        let db = PluginDb::new(&ns);
+        let target_path = namespace_file_path(&ns);
+
+        // Seed an initial document so the namespace is cached and valid.
+        assert!(db.put("k1", json!({"v": 1}), None).ok);
+        assert_eq!(db.get("k1").unwrap().data["v"], 1);
+
+        // Replace target file with a directory so Win32 MoveFileExW fails atomically.
+        std::fs::remove_file(&target_path).unwrap();
+        std::fs::create_dir(&target_path).unwrap();
+
+        // Update existing key should fail and roll back in-memory cache to v=1.
+        let upd = db.put("k1", json!({"v": 2}), None);
+        assert!(!upd.ok);
+        assert_eq!(db.get("k1").unwrap().data["v"], 1);
+
+        // Insert new key should fail and NOT remain in in-memory cache.
+        let ins = db.put("k2", json!({"v": 99}), None);
+        assert!(!ins.ok);
+        assert!(db.get("k2").is_none());
+
+        // Soft-delete existing key should fail and roll back to active v=1.
+        let rem = db.remove("k1");
+        assert!(!rem.ok);
+        assert_eq!(db.get("k1").unwrap().data["v"], 1);
+
+        // Clean up the blocking directory.
+        let _ = std::fs::remove_dir(&target_path);
     }
 }

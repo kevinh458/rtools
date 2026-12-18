@@ -1,8 +1,95 @@
 use cpui::Color;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-use crate::db::{CloudSyncConfig, PluginDb};
+use crate::db::{CloudSyncConfig, PluginDb, deserialize_or_default};
+
+fn deserialize_bool_true<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<bool>(v).unwrap_or(true))
+}
+
+fn deserialize_placeholder<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<String>(v).unwrap_or_else(|_| default_placeholder()))
+}
+
+fn deserialize_clear_delay<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<u32>(v).unwrap_or_else(|_| default_clear_delay()))
+}
+
+fn deserialize_grid_cols<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<usize>(v).unwrap_or_else(|_| default_grid_cols()))
+}
+
+fn deserialize_long_press_ms<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<u32>(v).unwrap_or_else(|_| default_long_press_ms()))
+}
+
+fn deserialize_vec_lenient<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::Array(arr) => Ok(arr
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<T>(item).ok())
+            .collect()),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn deserialize_super_panel_items<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SuperPanelItem>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::Array(arr) => Ok(arr
+            .into_iter()
+            .filter_map(|item| serde_json::from_value::<SuperPanelItem>(item).ok())
+            .collect()),
+        _ => Ok(default_super_panel_items()),
+    }
+}
+
+fn deserialize_map_lenient<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: DeserializeOwned,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    match v {
+        serde_json::Value::Object(map) => Ok(map
+            .into_iter()
+            .filter_map(|(k, val)| serde_json::from_value::<V>(val).ok().map(|v| (k, v)))
+            .collect()),
+        _ => Ok(BTreeMap::new()),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -318,23 +405,29 @@ pub fn default_super_panel_items() -> Vec<SuperPanelItem> {
 /// Super Panel configuration and pinned actions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuperPanelConfig {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub trigger: SuperPanelTrigger,
-    #[serde(default = "default_long_press_ms")]
+    #[serde(
+        default = "default_long_press_ms",
+        deserialize_with = "deserialize_long_press_ms"
+    )]
     pub long_press_ms: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub wallpaper: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub quick_translate: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub voice_interact: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub auto_pin_features: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_lenient")]
     pub blocked_apps: Vec<String>,
-    #[serde(default = "default_super_panel_items")]
+    #[serde(
+        default = "default_super_panel_items",
+        deserialize_with = "deserialize_super_panel_items"
+    )]
     pub items: Vec<SuperPanelItem>,
 }
 
@@ -375,58 +468,67 @@ pub struct PluginBehaviorConfig {
 /// persisted inside `PluginDb::new("rtools-core")` so it automatically participates in cloud sync.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub hotkey: HotkeyPreset,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub appearance: AppearanceMode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub accent: AccentPreset,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool_true")]
     pub auto_hide_on_blur: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool_true")]
     pub auto_paste_clipboard: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub auto_start: bool,
-    #[serde(default = "default_placeholder")]
+    #[serde(
+        default = "default_placeholder",
+        deserialize_with = "deserialize_placeholder"
+    )]
     pub search_placeholder: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub show_animation: ShowAnimationMode,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub window_place: WindowPlaceMode,
     /// Seconds before auto-clearing search query after hiding (0 = immediate, 180 = 3 min, u32::MAX = never).
-    #[serde(default = "default_clear_delay")]
+    #[serde(
+        default = "default_clear_delay",
+        deserialize_with = "deserialize_clear_delay"
+    )]
     pub clear_query_delay_secs: u32,
-    #[serde(default = "default_grid_cols")]
+    #[serde(
+        default = "default_grid_cols",
+        deserialize_with = "deserialize_grid_cols"
+    )]
     pub grid_cols: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_lenient")]
     pub disabled_plugins: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_lenient")]
     pub custom_scan_dirs: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub cloud_sync: CloudSyncConfig,
     /// Optional remembered window top-left position `(x, y)`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub last_window_pos: Option<(i32, i32)>,
     /// Whether custom local file launch is enabled.
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool_true")]
     pub local_launch_enabled: bool,
     /// User-added custom executables / shortcuts / files for instant launch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_lenient")]
     pub local_launch_items: Vec<LocalLaunchItem>,
     /// Whether the desktop floating ball widget is shown.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub float_ball_enabled: bool,
     /// Remembered desktop floating ball logical position `(x, y)`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub float_ball_pos: Option<(f32, f32)>,
     /// Super Panel preferences and pinned items.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub super_panel: SuperPanelConfig,
     /// Per-plugin runtime behavior settings (detach, kill on exit, auto-start, push to search).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_map_lenient")]
     pub plugin_configs: BTreeMap<String, PluginBehaviorConfig>,
     /// Items pinned to the launcher home search grid (e.g. `"app:<id>"` or `"plugin:<id>"`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_lenient")]
     pub pinned_items: Vec<String>,
 }
 
@@ -478,10 +580,24 @@ impl Default for AppSettings {
 impl AppSettings {
     const DB_NS: &'static str = "rtools-core";
     const DOC_KEY: &'static str = "app_settings";
+    const BACKUP_KEY: &'static str = "app_settings_backup";
 
     pub fn load() -> Self {
         let db = PluginDb::new(Self::DB_NS);
-        db.get_item::<Self>(Self::DOC_KEY).unwrap_or_default()
+        let Some(doc) = db.get(Self::DOC_KEY) else {
+            return Self::default();
+        };
+        match serde_json::from_value::<Self>(doc.data.clone()) {
+            Ok(settings) => settings,
+            Err(err) => {
+                eprintln!(
+                    "[RTools][settings] 解析用户配置失败，已备份原始配置至 {}: {err}",
+                    Self::BACKUP_KEY
+                );
+                let _ = db.put(Self::BACKUP_KEY, doc.data, None);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -559,5 +675,61 @@ mod tests {
         assert!(!parsed.float_ball_enabled);
         assert!(!parsed.super_panel.enabled);
         assert_eq!(parsed.super_panel.items.len(), 7);
+    }
+
+    #[test]
+    fn unknown_enum_variants_fallback_without_losing_other_settings() {
+        let future_json = r#"{
+            "hotkey": "super_future_chord",
+            "appearance": "oled_midnight",
+            "accent": "neon_magenta",
+            "show_animation": "spring_bounce",
+            "window_place": "top_right_corner",
+            "search_placeholder": "My Custom Prompt",
+            "custom_scan_dirs": ["D:\\Apps", "E:\\Tools"],
+            "pinned_items": ["plugin:json-editor", "app:vscode"],
+            "cloud_sync": {
+                "provider": "future_icloud_drive",
+                "endpoint": "https://dav.example.com/dav",
+                "username_or_key": "alice",
+                "secret_or_token": "s3cr3t-pass",
+                "auto_sync": true
+            },
+            "super_panel": {
+                "enabled": true,
+                "trigger": "future_gesture",
+                "long_press_ms": 420,
+                "items": [
+                    { "id": "sp:calc", "title": "计算器", "kind": { "type": "builtin", "value": "calculator" } },
+                    { "id": "sp:future", "title": "未来动作", "kind": { "type": "future_ai_agent", "value": "x" } },
+                    { "id": "sp:plug", "title": "插件", "kind": { "type": "plugin", "value": "json-editor" } }
+                ]
+            }
+        }"#;
+
+        let parsed: AppSettings = serde_json::from_str(future_json).unwrap();
+        // Unknown enum fields gracefully fall back to defaults
+        assert_eq!(parsed.hotkey, HotkeyPreset::default());
+        assert_eq!(parsed.appearance, AppearanceMode::default());
+        assert_eq!(parsed.accent, AccentPreset::default());
+        assert_eq!(parsed.show_animation, ShowAnimationMode::default());
+        assert_eq!(parsed.window_place, WindowPlaceMode::default());
+        assert_eq!(parsed.cloud_sync.provider, crate::db::CloudSyncProvider::Disabled);
+        assert_eq!(parsed.super_panel.trigger, SuperPanelTrigger::default());
+
+        // All other user settings remain completely intact
+        assert_eq!(parsed.search_placeholder, "My Custom Prompt");
+        assert_eq!(parsed.custom_scan_dirs, vec![r"D:\Apps", r"E:\Tools"]);
+        assert_eq!(parsed.pinned_items, vec!["plugin:json-editor", "app:vscode"]);
+        assert_eq!(parsed.cloud_sync.endpoint, "https://dav.example.com/dav");
+        assert_eq!(parsed.cloud_sync.username_or_key, "alice");
+        assert_eq!(parsed.cloud_sync.secret_or_token, "s3cr3t-pass");
+        assert!(parsed.cloud_sync.auto_sync);
+        assert!(parsed.super_panel.enabled);
+        assert_eq!(parsed.super_panel.long_press_ms, 420);
+        // Only the unknown item was dropped; valid items were preserved
+        assert_eq!(parsed.super_panel.items.len(), 2);
+        assert_eq!(parsed.super_panel.items[0].id, "sp:calc");
+        assert_eq!(parsed.super_panel.items[1].id, "sp:plug");
     }
 }

@@ -54,9 +54,19 @@ pub fn load_json<T: serde::de::DeserializeOwned + Default>(filename: &str) -> T 
         .unwrap_or_default()
 }
 
-/// Saves JSON pretty-printed to `data_dir()/<filename>`.
+/// Saves JSON pretty-printed to `data_dir()/<filename>` via an atomic temp-file swap.
 pub fn save_json<T: serde::Serialize>(filename: &str, value: &T) -> Result<(), String> {
     let path = data_dir().join(filename);
+    let tmp = data_dir().join(format!("{filename}.{}.tmp", std::process::id()));
     let content = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    std::fs::write(path, content).map_err(|e| e.to_string())
+    std::fs::write(&tmp, content).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path)
+        .or_else(|_| {
+            let _ = std::fs::remove_file(&path);
+            std::fs::rename(&tmp, &path)
+        })
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })
 }

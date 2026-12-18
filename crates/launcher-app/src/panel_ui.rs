@@ -9,7 +9,7 @@ use launcher_core::icon_util;
 use launcher_core::panel::{
     AlignMode, BadgeVariant, ButtonVariant, HostToPanelMsg, NodeStyle, PanelNode, PanelView,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Maintains host-local input buffers so typing into plugin `TextInput` / `TextArea` fields is
 /// instant and 100% lag-free, syncing cleanly whenever the plugin bumps an input's `rev`.
@@ -24,14 +24,50 @@ impl PanelUiState {
         Self::default()
     }
 
+    pub fn new_with_dark_mode(initial_dark: bool) -> Self {
+        Self {
+            input_buffers: HashMap::new(),
+            last_dark_mode: Some(initial_dark),
+        }
+    }
+
     pub fn reset(&mut self) {
         self.input_buffers.clear();
         self.last_dark_mode = None;
     }
 
+    pub fn reset_with_dark_mode(&mut self, initial_dark: bool) {
+        self.input_buffers.clear();
+        self.last_dark_mode = Some(initial_dark);
+    }
+
     /// Intercepts navigation keys declared in `view.capture_keys` BEFORE the top sub-input consumes them.
+    /// Modified shortcuts (e.g. `"Ctrl+Enter"`) are always checked before bare keys (e.g. `"Enter"`)
+    /// regardless of declaration order so a bare `"Enter"` can never steal `"Ctrl+Enter"`.
     pub fn capture_pre_input_keys(ui: &mut Ui<'_>, view: &PanelView, out: &mut Vec<HostToPanelMsg>) {
+        // Pass 1: Modified key combinations first.
         for spec in &view.capture_keys {
+            if !spec.contains('+') {
+                continue;
+            }
+            if spec.as_str() == "Ctrl+Enter"
+                && ui.shortcut_pressed(Shortcut::command(Key::Enter))
+            {
+                ui.take_key(Key::Enter);
+                out.push(HostToPanelMsg::Key {
+                    key: "Enter".into(),
+                    ctrl: true,
+                    shift: false,
+                    alt: false,
+                });
+            }
+        }
+
+        // Pass 2: Bare keys after modified combos have had priority.
+        for spec in &view.capture_keys {
+            if spec.contains('+') {
+                continue;
+            }
             match spec.as_str() {
                 "Tab" if ui.take_key(Key::Tab) => {
                     out.push(HostToPanelMsg::Key {
@@ -73,15 +109,6 @@ impl PanelUiState {
                         alt: false,
                     });
                 }
-                "Ctrl+Enter" if ui.shortcut_pressed(Shortcut::command(Key::Enter)) => {
-                    ui.take_key(Key::Enter);
-                    out.push(HostToPanelMsg::Key {
-                        key: "Enter".into(),
-                        ctrl: true,
-                        shift: false,
-                        alt: false,
-                    });
-                }
                 "Enter" if ui.take_key(Key::Enter) => {
                     out.push(HostToPanelMsg::Key {
                         key: "Enter".into(),
@@ -117,7 +144,9 @@ impl PanelUiState {
             out.push(HostToPanelMsg::DropFiles { paths });
         }
 
-        self.render_node(ui, &view.root, out);
+        let mut seen_inputs = HashSet::new();
+        self.render_node(ui, &view.root, out, &mut seen_inputs);
+        self.input_buffers.retain(|k, _| seen_inputs.contains(k));
     }
 
     fn render_node(
@@ -125,6 +154,7 @@ impl PanelUiState {
         ui: &mut Ui<'_>,
         node: &PanelNode,
         out: &mut Vec<HostToPanelMsg>,
+        seen_inputs: &mut HashSet<String>,
     ) {
         let t = ui.theme();
         match node {
@@ -140,7 +170,7 @@ impl PanelUiState {
                     let before_len = out.len();
                     let (_, resp) = row.children_with_response(|ui| {
                         for child in children {
-                            self.render_node(ui, child, out);
+                            self.render_node(ui, child, out, seen_inputs);
                         }
                     });
                     if resp.hovered() {
@@ -156,7 +186,7 @@ impl PanelUiState {
                 } else {
                     row.children(|ui| {
                         for child in children {
-                            self.render_node(ui, child, out);
+                            self.render_node(ui, child, out, seen_inputs);
                         }
                     });
                 }
@@ -166,7 +196,7 @@ impl PanelUiState {
                 col = apply_style(col, style, &t);
                 col.children(|ui| {
                     for child in children {
-                        self.render_node(ui, child, out);
+                        self.render_node(ui, child, out, seen_inputs);
                     }
                 });
             }
@@ -184,7 +214,7 @@ impl PanelUiState {
                 }
                 flow.children(|ui| {
                     for child in children {
-                        self.render_node(ui, child, out);
+                        self.render_node(ui, child, out, seen_inputs);
                     }
                 });
             }
@@ -194,7 +224,7 @@ impl PanelUiState {
                     scroll = scroll.fill();
                 }
                 scroll.children(|ui| {
-                    self.render_node(ui, child, out);
+                    self.render_node(ui, child, out, seen_inputs);
                 });
             }
             PanelNode::List {
@@ -208,7 +238,7 @@ impl PanelUiState {
                 }
                 list.show(|ui, idx| {
                     if let Some(item) = items.get(idx) {
-                        self.render_node(ui, item, out);
+                        self.render_node(ui, item, out, seen_inputs);
                     }
                 });
             }
@@ -428,11 +458,12 @@ impl PanelUiState {
                 w,
                 w_fill,
             } => {
+                seen_inputs.insert(id.clone());
                 let entry = self
                     .input_buffers
                     .entry(id.clone())
                     .or_insert_with(|| (*rev, value.clone()));
-                if *rev > entry.0 {
+                if *rev != entry.0 {
                     entry.0 = *rev;
                     entry.1 = value.clone();
                 }
@@ -474,6 +505,7 @@ impl PanelUiState {
                 w_fill,
                 h_fill,
             } => {
+                seen_inputs.insert(id.clone());
                 let entry = self
                     .input_buffers
                     .entry(id.clone())
@@ -483,7 +515,7 @@ impl PanelUiState {
                         entry.1 = value.clone();
                     }
                     entry.0 = *rev;
-                } else if *rev > entry.0 {
+                } else if *rev != entry.0 {
                     entry.0 = *rev;
                     entry.1 = value.clone();
                 }

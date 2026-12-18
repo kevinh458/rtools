@@ -54,12 +54,14 @@ fn main() -> Result<(), cpui::Error> {
         Err(_) => None,
     };
 
+    let start_silent = std::env::args().any(|a| a == "--silent");
     let settings = AppSettings::load();
     let app_icon = icon_util::generate_rtools_bitmap(64);
     let options = Options::new("RTools")
         .size(860, 460)
         .min_size(640, 220)
         .centered()
+        .visible(!start_silent)
         .decorations(false)
         .skip_taskbar(true)
         .icon(app_icon)

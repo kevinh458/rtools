@@ -20,10 +20,13 @@
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::io::Read;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Component, Path};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -52,8 +55,17 @@ pub const MAX_WASM_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum key/value payload size for sandboxed `db_set` calls (1 MiB).
 const MAX_DB_VALUE_BYTES: usize = 1024 * 1024;
 
+/// Maximum raw file size read by `fs_read_text` (4 MiB, prevents host OOM).
+const MAX_FS_TEXT_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Maximum raw file size read by `fs_read_base64` (keeps Base64 response inside guest memory).
 const MAX_FS_BASE64_INPUT_BYTES: u64 = 1024 * 1024;
+
+/// Maximum captured stdout/stderr bytes per stream for sandboxed `exec` calls (2 MiB).
+const MAX_EXEC_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum wall-clock timeout for non-detached `exec` calls.
+const EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Per-call instruction fuel cap (prevents runaway loops while allowing heavy JSON/list work).
 pub const FUEL_PER_CALL: u64 = 2_000_000_000;
@@ -328,6 +340,156 @@ struct ProcessSnapshotDto {
     rows: Vec<ProcessRowDto>,
 }
 
+fn read_file_capped(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("{e}"))?;
+    if !meta.is_file() {
+        return Err("目标不是文件".to_string());
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "文件过大（{} KiB，上限 {} KiB）",
+            meta.len() / 1024,
+            max_bytes / 1024
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("{e}"))?;
+    let mut bytes = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("文件超过大小上限（{} KiB）", max_bytes / 1024));
+    }
+    Ok(bytes)
+}
+
+fn read_stream_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = n.min(max_bytes - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn run_exec_with_limits(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> ExecResponse {
+    let mut child = match Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ExecResponse {
+                ok: false,
+                code: -1,
+                stdout: String::new(),
+                stderr: format!("{e}"),
+            };
+        }
+    };
+
+    let (out_tx, out_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = thread::Builder::new()
+            .name("rtools-exec-stdout".to_string())
+            .spawn(move || {
+                let _ = out_tx.send(read_stream_capped(stdout, max_output_bytes));
+            });
+    } else {
+        let _ = out_tx.send(Vec::new());
+    }
+
+    let (err_tx, err_rx) = mpsc::channel::<Vec<u8>>();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = thread::Builder::new()
+            .name("rtools-exec-stderr".to_string())
+            .spawn(move || {
+                let _ = err_tx.send(read_stream_capped(stderr, max_output_bytes));
+            });
+    } else {
+        let _ = err_tx.send(Vec::new());
+    }
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    match status {
+        Some(st) => {
+            let stdout_bytes = out_rx
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap_or_default();
+            let stderr_bytes = err_rx
+                .recv_timeout(Duration::from_millis(500))
+                .unwrap_or_default();
+            ExecResponse {
+                ok: st.success(),
+                code: st.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+            }
+        }
+        None => ExecResponse {
+            ok: false,
+            code: -1,
+            stdout: String::new(),
+            stderr: format!("命令执行超时（超过 {} 秒，已强制终止）", timeout.as_secs()),
+        },
+    }
+}
+
+fn validate_elevated_write_path(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err("目标路径包含非法控制字符".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("目标路径不能为空".to_string());
+    }
+    let p = Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err("提权写入仅允许绝对路径".to_string());
+    }
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("目标路径不允许包含上级目录跳转 (..)".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn read_guest_string(
     caller: &Caller<'_, WasmHostState>,
     ptr: u32,
@@ -549,9 +711,13 @@ fn register_host_functions(
                             },
                         );
                     };
-                    let mut cmd = Command::new(&req.program);
-                    cmd.args(&req.args).creation_flags(CREATE_NO_WINDOW);
                     let resp = if req.detached {
+                        let mut cmd = Command::new(&req.program);
+                        cmd.args(&req.args)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .creation_flags(CREATE_NO_WINDOW);
                         match cmd.spawn() {
                             Ok(_) => ExecResponse {
                                 ok: true,
@@ -567,20 +733,12 @@ fn register_host_functions(
                             },
                         }
                     } else {
-                        match cmd.output() {
-                            Ok(out) => ExecResponse {
-                                ok: out.status.success(),
-                                code: out.status.code().unwrap_or(-1),
-                                stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                            },
-                            Err(e) => ExecResponse {
-                                ok: false,
-                                code: -1,
-                                stdout: String::new(),
-                                stderr: format!("{e}"),
-                            },
-                        }
+                        run_exec_with_limits(
+                            &req.program,
+                            &req.args,
+                            EXEC_TIMEOUT,
+                            MAX_EXEC_OUTPUT_BYTES,
+                        )
                     };
                     write_guest_json(&mut caller, &resp)
                 },
@@ -604,16 +762,23 @@ fn register_host_functions(
                             },
                         );
                     };
-                    let resp = match std::fs::read_to_string(&path) {
-                        Ok(content) => FsReadResponse {
-                            ok: true,
-                            content,
-                            error: String::new(),
+                    let resp = match read_file_capped(&path, MAX_FS_TEXT_INPUT_BYTES) {
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(content) => FsReadResponse {
+                                ok: true,
+                                content,
+                                error: String::new(),
+                            },
+                            Err(e) => FsReadResponse {
+                                ok: false,
+                                content: String::new(),
+                                error: format!("文件不是有效的 UTF-8 文本: {e}"),
+                            },
                         },
                         Err(e) => FsReadResponse {
                             ok: false,
                             content: String::new(),
-                            error: format!("{e}"),
+                            error: e,
                         },
                     };
                     write_guest_json(&mut caller, &resp)
@@ -636,37 +801,16 @@ fn register_host_functions(
                             },
                         );
                     };
-                    let resp = match std::fs::metadata(&path) {
-                        Ok(meta) if meta.len() > MAX_FS_BASE64_INPUT_BYTES => FsReadResponse {
-                            ok: false,
-                            content: String::new(),
-                            error: format!(
-                                "文件过大（{} KiB，上限 {} KiB）",
-                                meta.len() / 1024,
-                                MAX_FS_BASE64_INPUT_BYTES / 1024
-                            ),
-                        },
-                        Ok(meta) if !meta.is_file() => FsReadResponse {
-                            ok: false,
-                            content: String::new(),
-                            error: "目标不是文件".into(),
-                        },
-                        Ok(_) => match std::fs::read(&path) {
-                            Ok(bytes) => FsReadResponse {
-                                ok: true,
-                                content: base64::engine::general_purpose::STANDARD.encode(bytes),
-                                error: String::new(),
-                            },
-                            Err(e) => FsReadResponse {
-                                ok: false,
-                                content: String::new(),
-                                error: format!("{e}"),
-                            },
+                    let resp = match read_file_capped(&path, MAX_FS_BASE64_INPUT_BYTES) {
+                        Ok(bytes) => FsReadResponse {
+                            ok: true,
+                            content: base64::engine::general_purpose::STANDARD.encode(bytes),
+                            error: String::new(),
                         },
                         Err(e) => FsReadResponse {
                             ok: false,
                             content: String::new(),
-                            error: format!("{e}"),
+                            error: e,
                         },
                     };
                     write_guest_json(&mut caller, &resp)
@@ -699,10 +843,12 @@ fn register_host_functions(
                             },
                         );
                     };
-                    let res = win_util::write_file_elevated(&req.path, &req.content).map(|()| {
-                        if req.flush_dns {
-                            let _ = win_util::flush_dns();
-                        }
+                    let res = validate_elevated_write_path(&req.path).and_then(|safe_path| {
+                        win_util::write_file_elevated_with_options(
+                            &safe_path,
+                            &req.content,
+                            req.flush_dns,
+                        )
                     });
                     let resp = match res {
                         Ok(()) => SimpleResultResponse {

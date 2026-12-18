@@ -45,10 +45,9 @@ pub enum SyncBgEvent {
 pub enum UpdateBgEvent {
     Checked(Result<Option<AppReleaseInfo>, String>),
     Progress(DownloadProgress),
-    Downloaded {
-        hot_update: bool,
-        result: Result<PathBuf, String>,
-    },
+    HotUpdateApplying,
+    HotUpdateReady(Result<(), String>),
+    Downloaded(Result<PathBuf, String>),
 }
 
 #[derive(Default)]
@@ -66,6 +65,7 @@ pub struct SettingsActions {
     pub open_store_plugin: Option<String>,
     pub open_dynamic: Option<usize>,
     pub plugins_toggled: bool,
+    pub copied_text: bool,
     pub toast: Option<String>,
 }
 
@@ -141,6 +141,23 @@ impl SettingsViewState {
             .is_some_and(|r| r.has_update)
     }
 
+    pub fn trigger_cloud_sync(&mut self, settings: &AppSettings, waker: Option<Waker>) {
+        if self.syncing || settings.cloud_sync.provider == CloudSyncProvider::Disabled {
+            return;
+        }
+        let cfg = settings.cloud_sync.clone();
+        let tx = self.sync_tx.clone();
+        self.syncing = true;
+        self.sync_status = "正在连接云端执行拉取合并与推送…".to_string();
+        std::thread::spawn(move || {
+            let res = db::run_cloud_sync(&cfg);
+            let _ = tx.send(SyncBgEvent::Finished(res));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
+    }
+
     pub fn trigger_update_check(&mut self, waker: Option<Waker>) {
         if self.update_checking {
             return;
@@ -210,10 +227,23 @@ impl SettingsViewState {
                     }
                 },
             );
-            let _ = tx.send(UpdateBgEvent::Downloaded {
-                hot_update,
-                result: res,
-            });
+            if hot_update {
+                match res {
+                    Ok(path) => {
+                        let _ = tx.send(UpdateBgEvent::HotUpdateApplying);
+                        if let Some(ref w) = waker {
+                            w.wake();
+                        }
+                        let apply_res = store::apply_seamless_hot_update(&path);
+                        let _ = tx.send(UpdateBgEvent::HotUpdateReady(apply_res));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(UpdateBgEvent::Downloaded(Err(e)));
+                    }
+                }
+            } else {
+                let _ = tx.send(UpdateBgEvent::Downloaded(res));
+            }
             if let Some(w) = waker {
                 w.wake();
             }
@@ -285,45 +315,48 @@ impl SettingsViewState {
                     }
                     self.update_progress = Some(p);
                 }
-                UpdateBgEvent::Downloaded {
-                    hot_update,
-                    result: Ok(path),
-                } => {
-                    self.update_downloading = false;
-                    self.update_progress = None;
-                    if hot_update {
-                        match store::apply_seamless_hot_update(&path) {
-                            Ok(()) => {
-                                let m = "✓ 更新包已就绪，正在无缝重启以完成更新…".to_string();
-                                self.update_status = m.clone();
-                                self.want_quit_for_update = true;
-                                msg = Some(m);
-                            }
-                            Err(e) => {
-                                let m = format!("热更新应用失败：{e}（可点击下方下载安装包手动安装）");
-                                self.update_status = m.clone();
-                                msg = Some(m);
-                            }
-                        }
-                    } else {
-                        let p_str = path.to_string_lossy().into_owned();
-                        match win_util::shell_open(&p_str) {
-                            Ok(()) => {
-                                let m = format!("✓ 安装包已启动：{p_str}");
-                                self.update_status = m.clone();
-                                msg = Some(m);
-                            }
-                            Err(e) => {
-                                let m = format!("已下载到 {p_str}，但启动失败：{e}");
-                                self.update_status = m.clone();
-                                msg = Some(m);
-                            }
+                UpdateBgEvent::HotUpdateApplying => {
+                    self.update_status = "正在解压并准备无缝重启…".to_string();
+                    if let Some(ref mut prog) = self.update_progress {
+                        prog.label = "正在解压并准备无缝重启…".to_string();
+                        if let Some(total) = prog.total {
+                            prog.downloaded = total;
                         }
                     }
                 }
-                UpdateBgEvent::Downloaded {
-                    result: Err(e), ..
-                } => {
+                UpdateBgEvent::HotUpdateReady(Ok(())) => {
+                    self.update_downloading = false;
+                    self.update_progress = None;
+                    let m = "✓ 更新包已就绪，正在无缝重启以完成更新…".to_string();
+                    self.update_status = m.clone();
+                    self.want_quit_for_update = true;
+                    msg = Some(m);
+                }
+                UpdateBgEvent::HotUpdateReady(Err(e)) => {
+                    self.update_downloading = false;
+                    self.update_progress = None;
+                    let m = format!("热更新应用失败：{e}（可点击下方下载安装包手动安装）");
+                    self.update_status = m.clone();
+                    msg = Some(m);
+                }
+                UpdateBgEvent::Downloaded(Ok(path)) => {
+                    self.update_downloading = false;
+                    self.update_progress = None;
+                    let p_str = path.to_string_lossy().into_owned();
+                    match win_util::shell_open(&p_str) {
+                        Ok(()) => {
+                            let m = format!("✓ 安装包已启动：{p_str}");
+                            self.update_status = m.clone();
+                            msg = Some(m);
+                        }
+                        Err(e) => {
+                            let m = format!("已下载到 {p_str}，但启动失败：{e}");
+                            self.update_status = m.clone();
+                            msg = Some(m);
+                        }
+                    }
+                }
+                UpdateBgEvent::Downloaded(Err(e)) => {
                     self.update_downloading = false;
                     self.update_progress = None;
                     self.update_status = format!("✗ {e}");
@@ -963,23 +996,33 @@ impl SettingsViewState {
                             .text_sm()
                             .muted();
                     });
-                    let delays: &[(u32, &str)] = &[
+                    let custom_label;
+                    let mut delays: Vec<(u32, &str)> = vec![
                         (0, "立即重置"),
                         (60, "1 分钟后"),
                         (180, "3 分钟后"),
                         (u32::MAX, "永不自动重置"),
                     ];
-                    let mut idx = delays
+                    let initial_idx = match delays
                         .iter()
                         .position(|&(d, _)| d == settings.clear_query_delay_secs)
-                        .unwrap_or(2);
+                    {
+                        Some(i) => i,
+                        None => {
+                            custom_label = format!("自定义 ({} 秒)", settings.clear_query_delay_secs);
+                            delays.push((settings.clear_query_delay_secs, custom_label.as_str()));
+                            delays.len() - 1
+                        }
+                    };
+                    let mut idx = initial_idx;
                     let opts: Vec<(usize, &str)> = delays
                         .iter()
                         .enumerate()
                         .map(|(i, (_, l))| (i, *l))
                         .collect();
                     ui.select(&mut idx, &opts).small().w(150);
-                    if let Some(&(d, _)) = delays.get(idx)
+                    if idx != initial_idx
+                        && let Some(&(d, _)) = delays.get(idx)
                         && d != settings.clear_query_delay_secs
                     {
                         settings.clear_query_delay_secs = d;
@@ -1628,6 +1671,7 @@ impl SettingsViewState {
                                                         serde_json::to_string_pretty(&doc.data)
                                                             .unwrap_or(preview.clone());
                                                     ui.copy_text(&pretty);
+                                                    act.copied_text = true;
                                                     act.toast =
                                                         Some(format!("已复制文档 {}", doc.id));
                                                 }
@@ -1702,17 +1746,7 @@ impl SettingsViewState {
                         && !self.syncing
                     {
                         let _ = settings.save();
-                        let cfg = settings.cloud_sync.clone();
-                        let tx = self.sync_tx.clone();
-                        self.syncing = true;
-                        self.sync_status = "正在连接云端执行拉取合并与推送…".to_string();
-                        std::thread::spawn(move || {
-                            let res = db::run_cloud_sync(&cfg);
-                            let _ = tx.send(SyncBgEvent::Finished(res));
-                            if let Some(w) = waker {
-                                w.wake();
-                            }
-                        });
+                        self.trigger_cloud_sync(settings, waker.clone());
                     }
                 });
 
