@@ -21,6 +21,14 @@ where
     Ok(serde_json::from_value::<String>(v).unwrap_or_else(|_| default_placeholder()))
 }
 
+fn deserialize_nickname<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<String>(v).unwrap_or_else(|_| default_nickname()))
+}
+
 fn deserialize_clear_delay<'de, D>(deserializer: D) -> Result<u32, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -530,6 +538,18 @@ pub struct AppSettings {
     /// Items pinned to the launcher home search grid (e.g. `"app:<id>"` or `"plugin:<id>"`).
     #[serde(default, deserialize_with = "deserialize_vec_lenient")]
     pub pinned_items: Vec<String>,
+    /// Optional custom user avatar PNG file path (persisted inside `data_dir()/user_avatar.png`).
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub user_avatar: String,
+    /// Optional user display nickname shown in Personal Center.
+    #[serde(
+        default = "default_nickname",
+        deserialize_with = "deserialize_nickname"
+    )]
+    pub user_nickname: String,
+    /// Whether RTools automatically checks for host application updates on startup and periodically.
+    #[serde(default = "default_true", deserialize_with = "deserialize_bool_true")]
+    pub auto_check_update: bool,
 }
 
 fn default_true() -> bool {
@@ -538,6 +558,10 @@ fn default_true() -> bool {
 
 fn default_placeholder() -> String {
     "Hi, RTools".to_string()
+}
+
+fn default_nickname() -> String {
+    "RTools 用户".to_string()
 }
 
 fn default_clear_delay() -> u32 {
@@ -573,6 +597,9 @@ impl Default for AppSettings {
             super_panel: SuperPanelConfig::default(),
             plugin_configs: BTreeMap::new(),
             pinned_items: Vec::new(),
+            user_avatar: String::new(),
+            user_nickname: default_nickname(),
+            auto_check_update: true,
         }
     }
 }
@@ -675,6 +702,9 @@ mod tests {
         assert!(!parsed.float_ball_enabled);
         assert!(!parsed.super_panel.enabled);
         assert_eq!(parsed.super_panel.items.len(), 7);
+        assert!(parsed.auto_check_update);
+        assert_eq!(parsed.user_nickname, "RTools 用户");
+        assert!(parsed.user_avatar.is_empty());
     }
 
     #[test]

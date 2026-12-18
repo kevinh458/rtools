@@ -75,7 +75,8 @@ impl StoreUiState {
         &mut self,
         ui: &mut Ui<'_>,
         settings: &mut AppSettings,
-        logo: &Bitmap,
+        avatar: &Bitmap,
+        has_app_update: bool,
         dynamic_plugins: &[InstalledDynamicPlugin],
         remote_registry: Option<&RemoteRegistry>,
         store_settings: &mut StoreSettings,
@@ -314,7 +315,7 @@ impl StoreUiState {
 
                     ui.separator();
 
-                    // Bottom bar: Avatar + 个人中心  [⚙] (matching Screenshot 6/7/8/9)
+                    // Bottom bar: Custom Circular Avatar + 个人中心  [⚙] (matching uTools layout)
                     ui.row()
                         .w_fill()
                         .px(10)
@@ -332,8 +333,11 @@ impl StoreUiState {
                                 .items_center()
                                 .hover(|s| s.bg(t.muted.alpha(0.7)))
                                 .children_with_response(|ui| {
-                                    ui.image(logo).size(24, 24);
+                                    ui.image(avatar).size(26, 26);
                                     ui.text("个人中心").text_sm().font_medium();
+                                    if has_app_update {
+                                        ui.badge("新版").primary();
+                                    }
                                 });
                             if prof_resp.hovered() {
                                 ui.set_cursor(CursorIcon::Pointer);
@@ -348,7 +352,11 @@ impl StoreUiState {
                                 .icon_only()
                                 .ghost()
                                 .small()
-                                .tooltip("打开偏好设置")
+                                .tooltip(if has_app_update {
+                                    "打开偏好设置（发现主程序新版本）"
+                                } else {
+                                    "打开偏好设置"
+                                })
                                 .response();
                             if gear_resp.hovered() {
                                 ui.set_cursor(CursorIcon::Pointer);

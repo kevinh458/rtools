@@ -45,13 +45,35 @@ pub fn to_cpui_appearance(mode: AppearanceMode) -> Appearance {
     }
 }
 
+fn acquire_single_instance(wait_for_restart: bool) -> Result<Option<SingleInstance>, ()> {
+    let attempts = if wait_for_restart { 30 } else { 1 };
+    for i in 0..attempts {
+        match SingleInstance::acquire("io.rtools.launcher") {
+            Ok(Acquired::Held(inst)) => return Ok(Some(inst)),
+            Ok(Acquired::Forwarded) => {
+                if wait_for_restart && i + 1 < attempts {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    continue;
+                }
+                return Err(());
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    Err(())
+}
+
 fn main() -> Result<(), cpui::Error> {
     launcher_core::store::cleanup_stale_update_artifacts();
 
-    let instance = match SingleInstance::acquire("io.rtools.launcher") {
-        Ok(Acquired::Held(inst)) => Some(inst),
-        Ok(Acquired::Forwarded) => return Ok(()),
-        Err(_) => None,
+    let wait_restart = std::env::args().any(|a| a == "--restart-wait");
+    if wait_restart {
+        std::thread::sleep(std::time::Duration::from_millis(220));
+    }
+
+    let instance = match acquire_single_instance(wait_restart) {
+        Ok(inst) => inst,
+        Err(()) => return Ok(()),
     };
 
     let start_silent = std::env::args().any(|a| a == "--silent");

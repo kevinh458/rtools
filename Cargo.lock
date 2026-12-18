@@ -1423,7 +1423,7 @@ dependencies = [
 
 [[package]]
 name = "launcher-core"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "base64",
  "chrono",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "rtools"
-version = "0.2.10"
+version = "0.2.11"
 dependencies = [
  "chrono",
  "cpui",

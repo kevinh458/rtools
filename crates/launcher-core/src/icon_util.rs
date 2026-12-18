@@ -444,167 +444,7 @@ where
     out
 }
 
-/// Sculptural multi-ribbon geometric **R** brand mark on a transparent canvas (`>=88%` fill, 4x4 SSAA).
-/// Designed with folded indigo-cobalt-cyan ribbon depth and optical curve weighting for crisp legibility from 16px to 256px.
-pub fn render_rtools_rgba(size: u32) -> Vec<u8> {
-    let s = size as f32;
-    let mut out = vec![0u8; (size * size * 4) as usize];
-    let aa_eps = 0.75 / s.max(16.0);
-
-    for y in 0..size {
-        for x in 0..size {
-            let mut r_acc = 0.0f32;
-            let mut g_acc = 0.0f32;
-            let mut b_acc = 0.0f32;
-            let mut a_acc = 0.0f32;
-
-            for sy in 0..4 {
-                for sx in 0..4 {
-                    let nx = (x as f32 + (sx as f32 + 0.5) * 0.25) / s;
-                    let ny = (y as f32 + (sy as f32 + 0.5) * 0.25) / s;
-                    let (cr, cg, cb, ca) = shade_rtools_mark(nx, ny, aa_eps);
-                    if ca > 0.0 {
-                        r_acc += cr * ca;
-                        g_acc += cg * ca;
-                        b_acc += cb * ca;
-                        a_acc += ca;
-                    }
-                }
-            }
-
-            let idx = ((y * size + x) * 4) as usize;
-            if a_acc > 0.001 {
-                out[idx] = (r_acc / a_acc).round().clamp(0.0, 255.0) as u8;
-                out[idx + 1] = (g_acc / a_acc).round().clamp(0.0, 255.0) as u8;
-                out[idx + 2] = (b_acc / a_acc).round().clamp(0.0, 255.0) as u8;
-                out[idx + 3] = ((a_acc / 16.0) * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-    out
-}
-
-#[inline]
-fn sd_rbox_asym(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r_left: f32, r_right: f32) -> f32 {
-    let r = if px >= cx { r_right } else { r_left };
-    let qx = (px - cx).abs() - hx + r;
-    let qy = (py - cy).abs() - hy + r;
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
-}
-
-#[inline]
-fn sd_kick_leg(px: f32, py: f32) -> f32 {
-    // Crisp beveled parallelogram ribbon launching from waist (0.45, 0.50) to foot (0.81, 0.935)
-    let slope = 0.78;
-    let cx = 0.455 + (py - 0.50) * slope;
-    let norm = (1.0 + slope * slope).sqrt();
-    let d_side = ((px - cx).abs() / norm) - 0.102;
-    let d_top = 0.495 - py;
-    let d_bot = py - 0.935;
-    let d_vert = d_top.max(d_bot);
-    // Smooth corner rounding (radius 0.038)
-    let r = 0.038;
-    let ox = d_side + r;
-    let oy = d_vert + r;
-    ox.max(0.0).hypot(oy.max(0.0)) + ox.max(oy).min(0.0) - r
-}
-
-#[inline]
-fn smoothstep_edge(dist: f32, eps: f32) -> f32 {
-    let t = ((eps - dist) / (2.0 * eps)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
-#[inline]
-fn alpha_over(dst: (f32, f32, f32, f32), src: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
-    let sa = src.3;
-    if sa <= 0.0001 {
-        return dst;
-    }
-    let out_a = sa + dst.3 * (1.0 - sa);
-    if out_a <= 0.0001 {
-        return (0.0, 0.0, 0.0, 0.0);
-    }
-    let out_r = (src.0 * sa + dst.0 * dst.3 * (1.0 - sa)) / out_a;
-    let out_g = (src.1 * sa + dst.1 * dst.3 * (1.0 - sa)) / out_a;
-    let out_b = (src.2 * sa + dst.2 * dst.3 * (1.0 - sa)) / out_a;
-    (out_r, out_g, out_b, out_a)
-}
-
-fn shade_rtools_mark(nx: f32, ny: f32, aa_eps: f32) -> (f32, f32, f32, f32) {
-    let mut col = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-
-    // 1. Back layer: Kinetic cyan-emerald speed leg emerging from under the waist
-    let d_leg = sd_kick_leg(nx, ny);
-    let a_leg = smoothstep_edge(d_leg, aa_eps);
-    if a_leg > 0.001 {
-        let t = ((ny - 0.50) / 0.44).clamp(0.0, 1.0);
-        // Luminous sky-cyan -> vibrant teal-emerald gradient
-        let mut r = 14.0 + 38.0 * t;
-        let mut g = 165.0 + 58.0 * t;
-        let mut b = 233.0 - 28.0 * t;
-        // Soft ambient occlusion shadow cast under the upper ribbon waist
-        let shadow = (1.0 - ((ny - 0.54) / 0.13).clamp(0.0, 1.0)) * 0.34;
-        r *= 1.0 - shadow;
-        g *= 1.0 - shadow;
-        b *= 1.0 - shadow;
-        // Subtle crisp bevel highlight near right leading edge
-        let edge_glow = ((-d_leg) / 0.035).clamp(0.0, 1.0);
-        let rim = (1.0 - edge_glow) * 0.18 * (1.0 - shadow);
-        r += (255.0 - r) * rim;
-        g += (255.0 - g) * rim;
-        b += (255.0 - b) * rim;
-        col = alpha_over(col, (r, g, b, a_leg));
-    }
-
-    // 2. Middle layer: Sculpted deep indigo-cobalt left vertical pillar
-    let d_spine = sd_rbox_asym(nx, ny, 0.225, 0.50, 0.115, 0.435, 0.068, 0.048);
-    let a_spine = smoothstep_edge(d_spine, aa_eps);
-    if a_spine > 0.001 {
-        let t = ((ny - 0.065) / 0.87).clamp(0.0, 1.0);
-        // Deep indigo (#4338CA) -> cobalt blue (#1D4ED8)
-        let mut r = 79.0 - 46.0 * t;
-        let mut g = 70.0 + 22.0 * t;
-        let mut b = 229.0 - 10.0 * t;
-        // Subtle cool specular strip along left ridge for 3D depth
-        let ridge = (1.0 - ((nx - 0.145).abs() / 0.065).clamp(0.0, 1.0)).powi(2) * 0.22;
-        r += (180.0 - r) * ridge;
-        g += (210.0 - g) * ridge;
-        b += (255.0 - b) * ridge;
-        col = alpha_over(col, (r, g, b, a_spine));
-    }
-
-    // 3. Top layer: Sweeping upper D-ribbon arch with optical curve weight & crease shadow
-    let d_outer = sd_rbox_asym(nx, ny, 0.535, 0.325, 0.345, 0.260, 0.068, 0.260);
-    let d_inner = sd_rbox_asym(nx, ny, 0.515, 0.325, 0.175, 0.090, 0.032, 0.090);
-    // Clip cleanly against left pillar edge so top-left corner aligns seamlessly
-    let d_loop = d_outer.max(-d_inner).max(0.11 - nx);
-    let a_loop = smoothstep_edge(d_loop, aa_eps);
-    if a_loop > 0.001 {
-        let tx = ((nx - 0.11) / 0.77).clamp(0.0, 1.0);
-        let ty = ((ny - 0.065) / 0.52).clamp(0.0, 1.0);
-        // Vivid electric sapphire (#3B82F6) sweeping to luminous sky (#38BDF8) on outer arch
-        let mut r = 59.0 - 10.0 * tx + 18.0 * (1.0 - ty);
-        let mut g = 115.0 + 78.0 * tx - 18.0 * ty;
-        let mut b = 246.0 + 6.0 * tx;
-        // Subtle fold shadow where ribbon wraps into the spine on the bottom-left waist
-        if ny > 0.40 && nx < 0.38 {
-            let fold = ((0.38 - nx) / 0.22).clamp(0.0, 1.0) * ((ny - 0.40) / 0.18).clamp(0.0, 1.0);
-            let dim = fold * 0.24;
-            r *= 1.0 - dim;
-            g *= 1.0 - dim;
-            b *= 1.0 - dim;
-        }
-        // Soft top-arch sheen
-        let top_sheen = (1.0 - (ty / 0.28).clamp(0.0, 1.0)) * (0.20 + 0.16 * tx);
-        r += (235.0 - r) * top_sheen;
-        g += (248.0 - g) * top_sheen;
-        b += (255.0 - b) * top_sheen;
-        col = alpha_over(col, (r, g, b, a_loop));
-    }
-
-    col
-}
+include!("brand_mark.rs");
 
 /// Remote Desktop (RemoteLI) — crisp desktop monitor with metallic stand & green RDP badge.
 fn render_remote_monitor_icon(size: u32) -> Vec<u8> {
@@ -1311,4 +1151,420 @@ fn read_hbitmap_rgba(color_bmp: HBITMAP, mask_bmp: HBITMAP) -> Option<Bitmap> {
     }
 
     Bitmap::from_rgba(w, h, bgra)
+}
+
+// ---------------------------------------------------------------------------
+// Custom User Avatar Management (import, square center-crop, anti-aliased circle mask, PNG save)
+// ---------------------------------------------------------------------------
+
+const MAX_AVATAR_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const AVATAR_SIZE: u32 = 128;
+
+/// Canonical persisted path for the user's custom circular avatar PNG.
+pub fn user_avatar_file_path() -> std::path::PathBuf {
+    crate::data_dir().join("user_avatar.png")
+}
+
+/// Generates a refined default circular avatar bitmap (subtle glass disc + RTools prism mark).
+pub fn generate_default_avatar_bitmap(size: u32) -> Bitmap {
+    let s = size as f32;
+    let mark = render_rtools_rgba(size);
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    let aa = 1.2 / s.max(16.0);
+
+    for y in 0..size {
+        for x in 0..size {
+            let nx = (x as f32 + 0.5) / s;
+            let ny = (y as f32 + 0.5) / s;
+            let dx = nx - 0.5;
+            let dy = ny - 0.5;
+            let dist = dx.hypot(dy);
+            let circle_a = smoothstep_edge(dist - 0.485, aa);
+            if circle_a <= 0.001 {
+                continue;
+            }
+            // Soft cool twilight-slate circular backdrop with subtle top-left radial glow
+            let g = ((nx + ny) * 0.5).clamp(0.0, 1.0);
+            let mut br = 36.0 + 18.0 * (1.0 - g);
+            let mut bg = 42.0 + 24.0 * (1.0 - g);
+            let mut bb = 62.0 + 36.0 * (1.0 - g);
+            // Subtle crisp inner ring
+            if dist > 0.435 {
+                let ring = ((dist - 0.435) / 0.05).clamp(0.0, 1.0) * 0.35;
+                br += (120.0 - br) * ring;
+                bg += (165.0 - bg) * ring;
+                bb += (255.0 - bb) * ring;
+            }
+
+            // Composite centered RTools prism mark scaled to ~72% inside the avatar circle
+            let mx = (nx - 0.5) / 0.72 + 0.5;
+            let my = (ny - 0.5) / 0.72 + 0.5;
+            let mut col = (br, bg, bb, circle_a);
+            if (0.0..1.0).contains(&mx) && (0.0..1.0).contains(&my) {
+                let sx = (mx * s).floor().clamp(0.0, s - 1.0) as u32;
+                let sy = (my * s).floor().clamp(0.0, s - 1.0) as u32;
+                let mi = ((sy * size + sx) * 4) as usize;
+                let ma = (mark[mi + 3] as f32 / 255.0) * circle_a;
+                if ma > 0.001 {
+                    col = alpha_over(
+                        col,
+                        (mark[mi] as f32, mark[mi + 1] as f32, mark[mi + 2] as f32, ma),
+                    );
+                }
+            }
+
+            let idx = ((y * size + x) * 4) as usize;
+            out[idx] = col.0.round().clamp(0.0, 255.0) as u8;
+            out[idx + 1] = col.1.round().clamp(0.0, 255.0) as u8;
+            out[idx + 2] = col.2.round().clamp(0.0, 255.0) as u8;
+            out[idx + 3] = (col.3 * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Bitmap::from_rgba(size, size, out).expect("valid default avatar bitmap")
+}
+
+/// Loads the user's custom circular avatar bitmap from `avatar_path` (or falls back to the
+/// default circular avatar if unset or unreadable).
+pub fn load_user_avatar_bitmap(avatar_path: &str) -> Bitmap {
+    let trimmed = avatar_path.trim();
+    if !trimmed.is_empty() {
+        let candidate = Path::new(trimmed);
+        let path_to_read = if candidate.is_file() {
+            Some(candidate.to_path_buf())
+        } else {
+            let fallback = user_avatar_file_path();
+            if fallback.is_file() {
+                Some(fallback)
+            } else {
+                None
+            }
+        };
+        if let Some(p) = path_to_read
+            && let Ok(bytes) = std::fs::read(&p)
+            && let Ok(bmp) = Bitmap::from_png(&bytes)
+        {
+            let (w, h) = bmp.size();
+            if w == AVATAR_SIZE && h == AVATAR_SIZE {
+                return bmp;
+            }
+            if let Some(circ) = crop_resize_circle_bitmap(&bmp, AVATAR_SIZE) {
+                return circ;
+            }
+        }
+    }
+    generate_default_avatar_bitmap(96)
+}
+
+/// Imports a user-selected image file (PNG, JPG, JPEG, BMP, GIF, WEBP), center-crops it to a
+/// crisp 128x128 anti-aliased circular PNG, saves it into `data_dir()/user_avatar.png`, and
+/// returns `(saved_path, bitmap)`.
+pub fn import_user_avatar(source_path: &Path) -> Result<(String, Bitmap), String> {
+    let meta = std::fs::metadata(source_path)
+        .map_err(|e| format!("无法读取所选图片文件: {e}"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("所选头像文件无效或为空".to_string());
+    }
+    if meta.len() > MAX_AVATAR_FILE_BYTES {
+        return Err("头像图片过大（最大支持 20 MB）".to_string());
+    }
+
+    let bytes = std::fs::read(source_path)
+        .map_err(|e| format!("读取头像图片失败: {e}"))?;
+
+    let src_bmp = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Bitmap::from_png(&bytes).map_err(|e| format!("PNG 图片解析失败: {e:?}"))?
+    } else {
+        decode_non_png_image_windows(source_path, AVATAR_SIZE)?
+    };
+
+    let rgba = crop_resize_circle_rgba(&src_bmp, AVATAR_SIZE)
+        .ok_or_else(|| "图片尺寸无效，无法生成头像".to_string())?;
+    let png_bytes = encode_rgba_to_png(AVATAR_SIZE, AVATAR_SIZE, &rgba);
+
+    let dest = user_avatar_file_path();
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&dest, &png_bytes)
+        .map_err(|e| format!("保存自定义头像失败: {e}"))?;
+
+    let bmp = Bitmap::from_rgba(AVATAR_SIZE, AVATAR_SIZE, rgba)
+        .ok_or_else(|| "生成头像位图失败".to_string())?;
+    Ok((dest.to_string_lossy().into_owned(), bmp))
+}
+
+/// Deletes any persisted custom avatar file so the app cleanly restores the default avatar.
+pub fn clear_user_avatar_file() {
+    let p = user_avatar_file_path();
+    if p.is_file() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+fn crop_resize_circle_bitmap(src: &Bitmap, target_size: u32) -> Option<Bitmap> {
+    let rgba = crop_resize_circle_rgba(src, target_size)?;
+    Bitmap::from_rgba(target_size, target_size, rgba)
+}
+
+fn crop_resize_circle_rgba(src: &Bitmap, target_size: u32) -> Option<Vec<u8>> {
+    let (sw, sh) = src.size();
+    if sw == 0 || sh == 0 || target_size == 0 {
+        return None;
+    }
+    let src_rgba = src.rgba();
+    let side = sw.min(sh) as f32;
+    let ox = (sw as f32 - side) * 0.5;
+    let oy = (sh as f32 - side) * 0.5;
+    let ts = target_size as f32;
+    let aa = 1.25 / ts.max(16.0);
+    let mut out = vec![0u8; (target_size * target_size * 4) as usize];
+
+    let sample_bilinear = |fx: f32, fy: f32| -> (f32, f32, f32, f32) {
+        let x0 = (fx.floor() as i32).clamp(0, sw as i32 - 1) as u32;
+        let y0 = (fy.floor() as i32).clamp(0, sh as i32 - 1) as u32;
+        let x1 = (x0 + 1).min(sw - 1);
+        let y1 = (y0 + 1).min(sh - 1);
+        let tx = (fx - fx.floor()).clamp(0.0, 1.0);
+        let ty = (fy - fy.floor()).clamp(0.0, 1.0);
+        let px = |x: u32, y: u32| -> (f32, f32, f32, f32) {
+            let i = ((y * sw + x) * 4) as usize;
+            (
+                src_rgba[i] as f32,
+                src_rgba[i + 1] as f32,
+                src_rgba[i + 2] as f32,
+                src_rgba[i + 3] as f32,
+            )
+        };
+        let c00 = px(x0, y0);
+        let c10 = px(x1, y0);
+        let c01 = px(x0, y1);
+        let c11 = px(x1, y1);
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let top = (
+            lerp(c00.0, c10.0, tx),
+            lerp(c00.1, c10.1, tx),
+            lerp(c00.2, c10.2, tx),
+            lerp(c00.3, c10.3, tx),
+        );
+        let bot = (
+            lerp(c01.0, c11.0, tx),
+            lerp(c01.1, c11.1, tx),
+            lerp(c01.2, c11.2, tx),
+            lerp(c01.3, c11.3, tx),
+        );
+        (
+            lerp(top.0, bot.0, ty),
+            lerp(top.1, bot.1, ty),
+            lerp(top.2, bot.2, ty),
+            lerp(top.3, bot.3, ty),
+        )
+    };
+
+    for y in 0..target_size {
+        for x in 0..target_size {
+            let nx = (x as f32 + 0.5) / ts;
+            let ny = (y as f32 + 0.5) / ts;
+            let dist = (nx - 0.5).hypot(ny - 0.5);
+            let mask = smoothstep_edge(dist - 0.49, aa);
+            if mask <= 0.001 {
+                continue;
+            }
+            // 2x2 supersampling for crisp downscaling without aliasing shimmer
+            let mut r = 0.0f32;
+            let mut g = 0.0f32;
+            let mut b = 0.0f32;
+            let mut a = 0.0f32;
+            for sy in 0..2 {
+                for sx in 0..2 {
+                    let u = (x as f32 + (sx as f32 + 0.5) * 0.5) / ts;
+                    let v = (y as f32 + (sy as f32 + 0.5) * 0.5) / ts;
+                    let fx = ox + u * side - 0.5;
+                    let fy = oy + v * side - 0.5;
+                    let c = sample_bilinear(fx, fy);
+                    r += c.0;
+                    g += c.1;
+                    b += c.2;
+                    a += c.3;
+                }
+            }
+            let idx = ((y * target_size + x) * 4) as usize;
+            out[idx] = (r * 0.25).round().clamp(0.0, 255.0) as u8;
+            out[idx + 1] = (g * 0.25).round().clamp(0.0, 255.0) as u8;
+            out[idx + 2] = (b * 0.25).round().clamp(0.0, 255.0) as u8;
+            out[idx + 3] = ((a * 0.25) * mask).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Some(out)
+}
+
+fn decode_non_png_image_windows(path: &Path, target_size: u32) -> Result<Bitmap, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "rtools_avatar_{}_{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let src_esc = path.to_string_lossy().replace('\'', "''");
+    let dst_esc = tmp.to_string_lossy().replace('\'', "''");
+    // Try GDI+ System.Drawing first (JPG/BMP/GIF/TIFF/PNG), falling back to WPF WIC BitmapDecoder (WEBP/HEIC/etc.)
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $sz = {target_size}; \
+         try {{ \
+           Add-Type -AssemblyName System.Drawing; \
+           $img = [System.Drawing.Image]::FromFile('{src_esc}'); \
+           try {{ \
+             $side = [Math]::Min($img.Width, $img.Height); \
+             $sx = [int][Math]::Floor(($img.Width - $side) / 2); \
+             $sy = [int][Math]::Floor(($img.Height - $side) / 2); \
+             $bmp = New-Object System.Drawing.Bitmap($sz, $sz); \
+             try {{ \
+               $g = [System.Drawing.Graphics]::FromImage($bmp); \
+               $g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic; \
+               $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::HighQuality; \
+               $g.DrawImage($img, (New-Object System.Drawing.Rectangle(0,0,$sz,$sz)), $sx, $sy, $side, $side, [System.Drawing.GraphicsUnit]::Pixel); \
+               $g.Dispose(); \
+               $bmp.Save('{dst_esc}', [System.Drawing.Imaging.ImageFormat]::Png); \
+             }} finally {{ $bmp.Dispose(); }} \
+           }} finally {{ $img.Dispose(); }} \
+         }} catch {{ \
+           Add-Type -AssemblyName PresentationCore; \
+           $fs = [System.IO.File]::OpenRead('{src_esc}'); \
+           try {{ \
+             $dec = [System.Windows.Media.Imaging.BitmapDecoder]::Create($fs, [System.Windows.Media.Imaging.BitmapCreateOptions]::PreservePixelFormat, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad); \
+             $frame = $dec.Frames[0]; \
+             $enc = New-Object System.Windows.Media.Imaging.PngBitmapEncoder; \
+             $enc.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($frame)); \
+             $out = [System.IO.File]::Create('{dst_esc}'); \
+             try {{ $enc.Save($out); }} finally {{ $out.Dispose(); }} \
+           }} finally {{ $fs.Dispose(); }} \
+         }}"
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(crate::win_util::CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("调用系统图片解码失败: {e}"))?;
+
+    let png_bytes = if out.status.success() {
+        std::fs::read(&tmp).ok()
+    } else {
+        None
+    };
+    let _ = std::fs::remove_file(&tmp);
+
+    let bytes = png_bytes.ok_or_else(|| {
+        "不支持该图片格式或图片已损坏（建议使用 PNG / JPG / BMP / GIF / WEBP）".to_string()
+    })?;
+    Bitmap::from_png(&bytes).map_err(|e| format!("解析解码后的头像失败: {e:?}"))
+}
+
+fn encode_rgba_to_png(w: u32, h: u32, rgba: &[u8]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if (c & 1) != 0 {
+                    (c >> 1) ^ 0xEDB8_8320
+                } else {
+                    c >> 1
+                };
+            }
+        }
+        !c
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in data {
+            a = (a + x as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    let mut raw = Vec::with_capacity((w as usize * 4 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        let row = &rgba[y * w as usize * 4..(y + 1) * w as usize * 4];
+        raw.extend_from_slice(row);
+    }
+
+    let mut z = vec![0x78, 0x01];
+    let mut pos = 0;
+    while pos < raw.len() {
+        let chunk = (raw.len() - pos).min(65535);
+        let last = if pos + chunk >= raw.len() { 1u8 } else { 0u8 };
+        z.push(last);
+        let len = chunk as u16;
+        z.extend_from_slice(&len.to_le_bytes());
+        z.extend_from_slice(&(!len).to_le_bytes());
+        z.extend_from_slice(&raw[pos..pos + chunk]);
+        pos += chunk;
+    }
+    z.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    };
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    push_chunk(&mut out, b"IHDR", &ihdr);
+    push_chunk(&mut out, b"IDAT", &z);
+    push_chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brand_mark_and_default_avatar_have_transparent_corners() {
+        let mark = generate_rtools_bitmap(64);
+        assert_eq!(mark.size(), (64, 64));
+        // Top-left corner must be fully transparent (no opaque plate)
+        assert_eq!(mark.rgba()[3], 0);
+        // Center spark must be opaque
+        let center_idx = ((32 * 64 + 32) * 4) as usize;
+        assert!(mark.rgba()[center_idx + 3] > 200);
+
+        let av = generate_default_avatar_bitmap(64);
+        assert_eq!(av.size(), (64, 64));
+        assert_eq!(av.rgba()[3], 0);
+        assert!(av.rgba()[center_idx + 3] > 200);
+    }
+
+    #[test]
+    fn png_roundtrip_and_circular_crop_preserve_dimensions_and_alpha() {
+        let mut src = vec![0u8; 40 * 24 * 4];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&[80, 160, 240, 255]);
+        }
+        let bmp = Bitmap::from_rgba(40, 24, src).unwrap();
+        let circ_rgba = crop_resize_circle_rgba(&bmp, 64).unwrap();
+        assert_eq!(circ_rgba[3], 0); // corner transparent
+        let mid = ((32 * 64 + 32) * 4) as usize;
+        assert_eq!(circ_rgba[mid + 3], 255); // center opaque
+
+        let png = encode_rgba_to_png(64, 64, &circ_rgba);
+        let decoded = Bitmap::from_png(&png).expect("valid encoded PNG");
+        assert_eq!(decoded.size(), (64, 64));
+        assert_eq!(decoded.rgba()[mid], 80);
+        assert_eq!(decoded.rgba()[mid + 1], 160);
+        assert_eq!(decoded.rgba()[mid + 2], 240);
+    }
 }

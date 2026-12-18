@@ -12,6 +12,7 @@ use launcher_core::win_util;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -42,8 +43,15 @@ pub enum SyncBgEvent {
     Finished(Result<String, String>),
 }
 
+pub enum AvatarBgEvent {
+    Imported(Result<(String, Bitmap), String>),
+}
+
 pub enum UpdateBgEvent {
-    Checked(Result<Option<AppReleaseInfo>, String>),
+    Checked {
+        silent: bool,
+        result: Result<Option<AppReleaseInfo>, String>,
+    },
     Progress(DownloadProgress),
     HotUpdateApplying,
     HotUpdateReady(Result<(), String>),
@@ -66,6 +74,7 @@ pub struct SettingsActions {
     pub open_dynamic: Option<usize>,
     pub plugins_toggled: bool,
     pub copied_text: bool,
+    pub avatar_reset: bool,
     pub toast: Option<String>,
 }
 
@@ -86,11 +95,20 @@ pub struct SettingsViewState {
     pub sync_status: String,
     pub sync_tx: Sender<SyncBgEvent>,
     pub sync_rx: Receiver<SyncBgEvent>,
+    pub avatar_importing: bool,
+    pub pending_avatar_bitmap: Option<Bitmap>,
+    pub avatar_tx: Sender<AvatarBgEvent>,
+    pub avatar_rx: Receiver<AvatarBgEvent>,
     pub update_checking: bool,
     pub update_downloading: bool,
     pub update_progress: Option<DownloadProgress>,
     pub update_status: String,
     pub latest_release: Option<AppReleaseInfo>,
+    pub last_update_check_at: Option<Instant>,
+    pub last_update_check_label: Option<String>,
+    pub next_auto_update_check: Instant,
+    pub notified_update_version: Option<String>,
+    pub update_banner_dismissed: bool,
     pub want_quit_for_update: bool,
     pub update_tx: Sender<UpdateBgEvent>,
     pub update_rx: Receiver<UpdateBgEvent>,
@@ -99,6 +117,7 @@ pub struct SettingsViewState {
 impl SettingsViewState {
     pub fn new() -> Self {
         let (sync_tx, sync_rx) = mpsc::channel();
+        let (avatar_tx, avatar_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         let default_backup = launcher_core::data_dir()
             .join("rtools_backup.json")
@@ -121,14 +140,23 @@ impl SettingsViewState {
             sync_status: "所有插件数据已按统一版本化文档库格式存储于本地（支持增量云同步）".to_string(),
             sync_tx,
             sync_rx,
+            avatar_importing: false,
+            pending_avatar_bitmap: None,
+            avatar_tx,
+            avatar_rx,
             update_checking: false,
             update_downloading: false,
             update_progress: None,
             update_status: format!(
-                "当前版本 v{}，点击「检查更新」获取最新 Release",
+                "当前版本 v{}，已开启启动及后台自动检测更新",
                 env!("CARGO_PKG_VERSION")
             ),
             latest_release: None,
+            last_update_check_at: None,
+            last_update_check_label: None,
+            next_auto_update_check: Instant::now() + Duration::from_secs(6),
+            notified_update_version: None,
+            update_banner_dismissed: false,
             want_quit_for_update: false,
             update_tx,
             update_rx,
@@ -139,6 +167,32 @@ impl SettingsViewState {
         self.latest_release
             .as_ref()
             .is_some_and(|r| r.has_update)
+    }
+
+    pub fn latest_update_version(&self) -> Option<&str> {
+        self.latest_release
+            .as_ref()
+            .filter(|r| r.has_update)
+            .map(|r| r.version.as_str())
+    }
+
+    pub fn take_updated_avatar(&mut self) -> Option<Bitmap> {
+        self.pending_avatar_bitmap.take()
+    }
+
+    pub fn trigger_import_avatar(&mut self, source_path: PathBuf, waker: Option<Waker>) {
+        if self.avatar_importing {
+            return;
+        }
+        self.avatar_importing = true;
+        let tx = self.avatar_tx.clone();
+        std::thread::spawn(move || {
+            let res = icon_util::import_user_avatar(&source_path);
+            let _ = tx.send(AvatarBgEvent::Imported(res));
+            if let Some(w) = waker {
+                w.wake();
+            }
+        });
     }
 
     pub fn trigger_cloud_sync(&mut self, settings: &AppSettings, waker: Option<Waker>) {
@@ -159,16 +213,23 @@ impl SettingsViewState {
     }
 
     pub fn trigger_update_check(&mut self, waker: Option<Waker>) {
-        if self.update_checking {
+        self.trigger_update_check_ex(false, waker);
+    }
+
+    pub fn trigger_update_check_ex(&mut self, silent: bool, waker: Option<Waker>) {
+        if self.update_checking || self.update_downloading {
             return;
         }
         self.update_checking = true;
-        self.update_status = "正在检查最新版本…".to_string();
+        self.next_auto_update_check = Instant::now() + Duration::from_secs(30 * 60);
+        if !silent || self.latest_release.is_none() {
+            self.update_status = "正在检查最新版本…".to_string();
+        }
         let tx = self.update_tx.clone();
         let current = env!("CARGO_PKG_VERSION").to_string();
         std::thread::spawn(move || {
-            let res = store::check_latest_app_release(&current);
-            let _ = tx.send(UpdateBgEvent::Checked(res));
+            let result = store::check_latest_app_release(&current);
+            let _ = tx.send(UpdateBgEvent::Checked { silent, result });
             if let Some(w) = waker {
                 w.wake();
             }
@@ -268,34 +329,90 @@ impl SettingsViewState {
                 }
             }
         }
+        while let Ok(evt) = self.avatar_rx.try_recv() {
+            self.avatar_importing = false;
+            match evt {
+                AvatarBgEvent::Imported(Ok((saved_path, bmp))) => {
+                    settings.user_avatar = saved_path;
+                    let _ = settings.save();
+                    self.pending_avatar_bitmap = Some(bmp);
+                    msg = Some("✓ 自定义头像已更新".to_string());
+                }
+                AvatarBgEvent::Imported(Err(e)) => {
+                    msg = Some(format!("✗ {e}"));
+                }
+            }
+        }
         while let Ok(evt) = self.update_rx.try_recv() {
             match evt {
-                UpdateBgEvent::Checked(Ok(Some(info))) => {
+                UpdateBgEvent::Checked {
+                    silent,
+                    result: Ok(Some(info)),
+                } => {
                     self.update_checking = false;
+                    self.last_update_check_at = Some(Instant::now());
+                    self.last_update_check_label =
+                        Some(chrono::Local::now().format("%H:%M").to_string());
+                    self.next_auto_update_check = Instant::now() + Duration::from_secs(30 * 60);
                     if info.has_update {
                         self.update_status = format!(
                             "发现新版本 v{}（当前 v{}）",
                             info.version,
                             env!("CARGO_PKG_VERSION")
                         );
+                        if self.notified_update_version.as_deref() != Some(info.version.as_str()) {
+                            self.notified_update_version = Some(info.version.clone());
+                            self.update_banner_dismissed = false;
+                            msg = Some(format!(
+                                "发现 RTools 新版本 v{}，前往「管理中心 → 关于 RTools」一键更新",
+                                info.version
+                            ));
+                        }
                     } else {
                         self.update_status = format!(
                             "✓ 当前已是最新版本 (v{})",
                             env!("CARGO_PKG_VERSION")
                         );
+                        if !silent {
+                            msg = Some(format!(
+                                "✓ 当前已是最新版本 v{}",
+                                env!("CARGO_PKG_VERSION")
+                            ));
+                        }
                     }
                     self.latest_release = Some(info);
                 }
-                UpdateBgEvent::Checked(Ok(None)) => {
+                UpdateBgEvent::Checked {
+                    silent: _,
+                    result: Ok(None),
+                } => {
                     self.update_checking = false;
+                    self.last_update_check_at = Some(Instant::now());
+                    self.last_update_check_label =
+                        Some(chrono::Local::now().format("%H:%M").to_string());
+                    self.next_auto_update_check = Instant::now() + Duration::from_secs(30 * 60);
                     self.update_status = format!(
                         "当前版本 v{}（尚未发布正式 Release）",
                         env!("CARGO_PKG_VERSION")
                     );
                 }
-                UpdateBgEvent::Checked(Err(e)) => {
+                UpdateBgEvent::Checked {
+                    silent,
+                    result: Err(e),
+                } => {
                     self.update_checking = false;
-                    self.update_status = format!("✗ {e}");
+                    // Auto-retry in 5 minutes when a background check fails (e.g. boot network not ready)
+                    self.next_auto_update_check = Instant::now() + Duration::from_secs(5 * 60);
+                    if !silent || self.latest_release.is_none() {
+                        self.update_status = if silent {
+                            format!(
+                                "当前版本 v{}（上次后台检测未能连网，将在 5 分钟后自动重试）",
+                                env!("CARGO_PKG_VERSION")
+                            )
+                        } else {
+                            format!("✗ {e}")
+                        };
+                    }
                 }
                 UpdateBgEvent::Progress(p) => {
                     if let Some(total) = p.total {
@@ -373,6 +490,7 @@ impl SettingsViewState {
         ui: &mut Ui<'_>,
         settings: &mut AppSettings,
         logo: &Bitmap,
+        avatar: &Bitmap,
         app_count: usize,
         is_scanning: bool,
         dynamic_plugins: &[InstalledDynamicPlugin],
@@ -381,6 +499,12 @@ impl SettingsViewState {
     ) -> SettingsActions {
         let mut act = SettingsActions::default();
         let t = ui.theme();
+
+        // Handle custom avatar image picker result from any settings tab
+        if let Some([path]) = ui.file_dialog_result("user_avatar_pick") {
+            self.trigger_import_avatar(path.clone(), waker.clone());
+            act.toast = Some("正在裁剪并应用自定义头像…".to_string());
+        }
 
         if self.active_tab == SettingsTab::MyData && self.stats_dirty {
             self.stats_cache = db::all_namespace_stats();
@@ -449,7 +573,15 @@ impl SettingsViewState {
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().p(18).gap(14).children(|ui| match self.active_tab {
                     SettingsTab::MyData => {
-                        self.render_my_data(ui, settings, logo, dynamic_plugins, waker, &mut act);
+                        self.render_my_data(
+                            ui,
+                            settings,
+                            logo,
+                            avatar,
+                            dynamic_plugins,
+                            waker,
+                            &mut act,
+                        );
                     }
                     SettingsTab::General => {
                         self.render_general(ui, settings, &mut act);
@@ -461,13 +593,13 @@ impl SettingsViewState {
                         self.render_indexing(ui, settings, app_count, is_scanning, &mut act);
                     }
                     SettingsTab::Appearance => {
-                        self.render_appearance(ui, settings, &mut act);
+                        self.render_appearance(ui, settings, avatar, &mut act);
                     }
                     SettingsTab::Plugins => {
                         self.render_plugins(ui, settings, dynamic_plugins, &mut act);
                     }
                     SettingsTab::About => {
-                        self.render_about(ui, mirror_prefix, waker, &mut act);
+                        self.render_about(ui, settings, logo, mirror_prefix, waker, &mut act);
                     }
                 });
             });
@@ -636,7 +768,7 @@ impl SettingsViewState {
                         ui.icon(IconName::Help)
                             .size(14)
                             .text_color(t.muted_foreground)
-                            .tooltip("在桌面显示可自由拖动的置顶悬浮球：单击呼出/隐藏搜索框，右键打开超级面板");
+                            .tooltip("在桌面显示可自由拖动的置顶悬浮球：单击呼出/隐藏搜索框，右键打开快捷菜单（市场/设置/重启/隐藏）");
                     });
                     if settings.float_ball_enabled
                         && ui.button("重置位置").outline().small().clicked()
@@ -1358,13 +1490,15 @@ impl SettingsViewState {
     }
 
     // -----------------------------------------------------------------------
-    // Tab: 我的数据 (严格对齐图5：顶部统计+刷新+用量，每行插件专属图标+文档数+操作按钮)
+    // Tab: 个人中心 / 我的数据 (顶部个人资料头像卡片 + 本地/云同步文档统计)
     // -----------------------------------------------------------------------
+    #[allow(clippy::too_many_arguments)]
     fn render_my_data(
         &mut self,
         ui: &mut Ui<'_>,
         settings: &mut AppSettings,
         logo: &Bitmap,
+        avatar: &Bitmap,
         dynamic_plugins: &[InstalledDynamicPlugin],
         waker: Option<Waker>,
         act: &mut SettingsActions,
@@ -1373,6 +1507,91 @@ impl SettingsViewState {
         let total_bytes: u64 = self.stats_cache.iter().map(|s| s.size_bytes).sum();
         let total_docs: usize = self.stats_cache.iter().map(|s| s.active_docs).sum();
         let cloud_enabled = settings.cloud_sync.provider != CloudSyncProvider::Disabled;
+
+        // Profile & Custom Avatar Card (uTools-inspired Personal Center header)
+        let mut pick_avatar = false;
+        let mut reset_avatar = false;
+        let has_custom_avatar = !settings.user_avatar.trim().is_empty();
+        ui.row()
+            .w_fill()
+            .p(16)
+            .gap(14)
+            .rounded_lg()
+            .bg(t.surface)
+            .border(1.0, t.border)
+            .items_center()
+            .children(|ui| {
+                let (_, av_resp) = ui
+                    .row()
+                    .size(56, 56)
+                    .rounded_full()
+                    .items_center()
+                    .justify_center()
+                    .border(2.0, t.accent.alpha(0.45))
+                    .hover(|s| s.border(2.0, t.accent))
+                    .children_with_response(|ui| {
+                        ui.image(avatar).size(50, 50);
+                    });
+                ui.tooltip(&av_resp, "点击更换自定义头像");
+                if av_resp.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                if av_resp.clicked() && !self.avatar_importing {
+                    pick_avatar = true;
+                }
+
+                ui.column().w_fill().gap(6).children(|ui| {
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        let prev_nick = settings.user_nickname.clone();
+                        ui.text_input(&mut settings.user_nickname)
+                            .placeholder("输入昵称")
+                            .small()
+                            .w(180);
+                        if settings.user_nickname != prev_nick {
+                            let _ = settings.save();
+                        }
+                        if has_custom_avatar {
+                            ui.badge("自定义头像").primary();
+                        }
+                    });
+                    ui.text("点击头像可选择本地图片（自动裁剪为圆形，支持 PNG / JPG / BMP / GIF / WEBP）")
+                        .text_sm()
+                        .muted();
+                });
+
+                ui.row().gap(6).items_center().children(|ui| {
+                    let btn_txt = if self.avatar_importing {
+                        "处理中…"
+                    } else {
+                        "更换头像"
+                    };
+                    if ui.button(btn_txt).outline().small().clicked() && !self.avatar_importing {
+                        pick_avatar = true;
+                    }
+                    if has_custom_avatar
+                        && ui.button("恢复默认").ghost().small().clicked()
+                        && !self.avatar_importing
+                    {
+                        reset_avatar = true;
+                    }
+                });
+            });
+
+        if pick_avatar {
+            ui.show_file_dialog(
+                "user_avatar_pick",
+                FileDialog::open_file()
+                    .title("选择个人头像图片")
+                    .filter("图片文件", &["png", "jpg", "jpeg", "bmp", "gif", "webp"]),
+            );
+        }
+        if reset_avatar {
+            icon_util::clear_user_avatar_file();
+            settings.user_avatar.clear();
+            let _ = settings.save();
+            act.avatar_reset = true;
+            act.toast = Some("已恢复默认头像".to_string());
+        }
 
         // Top 3-column summary header
         ui.column()
@@ -1854,13 +2073,18 @@ impl SettingsViewState {
         &mut self,
         ui: &mut Ui<'_>,
         settings: &mut AppSettings,
+        avatar: &Bitmap,
         act: &mut SettingsActions,
     ) {
         let t = ui.theme();
         ui.text("外观与流畅度").font_semibold();
-        ui.text("定制深浅外观、主题强调色与呼出动画体验")
+        ui.text("定制个人头像、深浅外观、主题强调色与呼出动画体验")
             .text_sm()
             .muted();
+
+        let mut pick_avatar = false;
+        let mut reset_avatar = false;
+        let has_custom_avatar = !settings.user_avatar.trim().is_empty();
 
         ui.column()
             .w_fill()
@@ -1870,6 +2094,59 @@ impl SettingsViewState {
             .bg(t.surface)
             .border(1.0, t.border)
             .children(|ui| {
+                // Custom User Avatar row
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    let (_, av_resp) = ui
+                        .row()
+                        .size(38, 38)
+                        .rounded_full()
+                        .items_center()
+                        .justify_center()
+                        .border(1.5, t.accent.alpha(0.45))
+                        .hover(|s| s.border(1.5, t.accent))
+                        .children_with_response(|ui| {
+                            ui.image(avatar).size(34, 34);
+                        });
+                    ui.tooltip(&av_resp, "点击更换个人头像");
+                    if av_resp.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if av_resp.clicked() && !self.avatar_importing {
+                        pick_avatar = true;
+                    }
+
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text("个人头像").font_medium();
+                        ui.text("显示在主搜索框右上角与插件市场个人中心，点击即可更换")
+                            .text_sm()
+                            .muted();
+                    });
+
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if ui
+                            .button(if self.avatar_importing {
+                                "处理中…"
+                            } else {
+                                "更换头像"
+                            })
+                            .outline()
+                            .small()
+                            .clicked()
+                            && !self.avatar_importing
+                        {
+                            pick_avatar = true;
+                        }
+                        if has_custom_avatar
+                            && ui.button("恢复默认").ghost().small().clicked()
+                            && !self.avatar_importing
+                        {
+                            reset_avatar = true;
+                        }
+                    });
+                });
+
+                ui.separator();
+
                 // Appearance mode
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
                     ui.column().w_fill().gap(2).children(|ui| {
@@ -1998,6 +2275,22 @@ impl SettingsViewState {
                     });
                 });
             });
+
+        if pick_avatar {
+            ui.show_file_dialog(
+                "user_avatar_pick",
+                FileDialog::open_file()
+                    .title("选择个人头像图片")
+                    .filter("图片文件", &["png", "jpg", "jpeg", "bmp", "gif", "webp"]),
+            );
+        }
+        if reset_avatar {
+            icon_util::clear_user_avatar_file();
+            settings.user_avatar.clear();
+            let _ = settings.save();
+            act.avatar_reset = true;
+            act.toast = Some("已恢复默认头像".to_string());
+        }
     }
 
     fn render_indexing(
@@ -2247,11 +2540,25 @@ impl SettingsViewState {
     fn render_about(
         &mut self,
         ui: &mut Ui<'_>,
+        settings: &mut AppSettings,
+        logo: &Bitmap,
         mirror_prefix: &str,
         waker: Option<Waker>,
         act: &mut SettingsActions,
     ) {
         let t = ui.theme();
+
+        // Auto-check for host updates when visiting About (with 5-minute cooldown, matching Plugin Market)
+        if settings.auto_check_update
+            && !self.update_checking
+            && !self.update_downloading
+            && self
+                .last_update_check_at
+                .is_none_or(|ts| ts.elapsed() >= Duration::from_secs(5 * 60))
+        {
+            self.trigger_update_check_ex(true, waker.clone());
+        }
+
         ui.text("关于 RTools").font_semibold();
 
         ui.column()
@@ -2263,6 +2570,7 @@ impl SettingsViewState {
             .border(1.0, t.border)
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.image(logo).size(30, 30);
                     ui.text("RTools 效率启动器").font_semibold();
                     ui.badge(concat!("v", env!("CARGO_PKG_VERSION"))).primary();
                     ui.badge("纯 Rust + CPUI · 0 显存");
@@ -2303,11 +2611,14 @@ impl SettingsViewState {
                             ui.badge("已是最新");
                         }
                     }
+                    if let Some(ref lbl) = self.last_update_check_label {
+                        ui.text(format_args!("上次检测 {lbl}")).text_sm().muted();
+                    }
                     ui.spacer();
                     let btn_label = if self.update_checking {
                         "检查中…"
                     } else {
-                        "检查更新"
+                        "立即检查"
                     };
                     if ui.button(btn_label).outline().small().clicked()
                         && !self.update_checking
@@ -2318,6 +2629,28 @@ impl SettingsViewState {
                 });
 
                 ui.text(&self.update_status).text_sm().muted();
+
+                ui.separator();
+
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.text("自动检测软件更新").font_medium();
+                        ui.text("启动后及后台每 30 分钟自动检测 RTools 新版本（与插件自动更新同步）")
+                            .text_sm()
+                            .muted();
+                    });
+                    let prev = settings.auto_check_update;
+                    ui.switch(&mut settings.auto_check_update, "");
+                    if settings.auto_check_update != prev {
+                        let _ = settings.save();
+                        if settings.auto_check_update {
+                            do_check = true;
+                            act.toast = Some("已开启软件自动检测更新".to_string());
+                        } else {
+                            act.toast = Some("已关闭软件自动检测更新".to_string());
+                        }
+                    }
+                });
 
                 if self.update_downloading
                     && let Some(ref prog) = self.update_progress

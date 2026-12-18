@@ -17,6 +17,10 @@ pub fn float_ball_window() -> Window {
     Window::named("float_ball")
 }
 
+pub fn float_ball_menu_window() -> Window {
+    Window::named("float_ball_menu")
+}
+
 pub fn super_panel_window() -> Window {
     Window::named("super_panel")
 }
@@ -24,6 +28,8 @@ pub fn super_panel_window() -> Window {
 pub const SUPER_PANEL_W: f32 = 316.0;
 pub const SUPER_PANEL_H: f32 = 438.0;
 pub const FLOAT_BALL_SIZE: f32 = 58.0;
+pub const FLOAT_BALL_MENU_W: f32 = 112.0;
+pub const FLOAT_BALL_MENU_H: f32 = 156.0;
 
 /// Checks whether the floating ball's center at logical top-left `pos` lies inside a logical rect.
 pub fn is_float_ball_pos_in_rect(pos: (f32, f32), x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -66,8 +72,17 @@ pub fn default_float_ball_pos(monitors: &[Monitor]) -> Option<(f32, f32)> {
 #[derive(Default)]
 pub struct FloatBallActions {
     pub toggle_main: bool,
-    pub open_super_panel: bool,
+    pub open_context_menu: Option<(f32, f32)>,
     pub pos_changed: Option<(f32, f32)>,
+}
+
+#[derive(Default)]
+pub struct FloatBallMenuActions {
+    pub open_store: bool,
+    pub open_settings: bool,
+    pub restart_app: bool,
+    pub hide_ball: bool,
+    pub close_menu: bool,
 }
 
 #[derive(Default)]
@@ -245,7 +260,7 @@ impl FloatBallState {
                     .children_with_response(|ui| {
                         ui.image(logo).size(30, 30);
                     });
-                ui.tooltip(&resp, "RTools 悬浮球 · 左键呼出搜索 / 拖动移位 / 右键超级面板");
+                ui.tooltip(&resp, "RTools 悬浮球 · 左键呼出搜索 / 拖动移位 / 右键快捷菜单");
 
                 if resp.hovered() {
                     ui.set_cursor(CursorIcon::Pointer);
@@ -280,7 +295,214 @@ impl FloatBallState {
                     }
                 }
                 if resp.secondary_clicked() {
-                    act.open_super_panel = true;
+                    let pos = ui.window_position().unwrap_or((0.0, 0.0));
+                    act.open_context_menu = Some(pos);
+                }
+            });
+
+        act
+    }
+}
+
+/// Computes the logical top-left position for the Floating Ball right-click popup menu
+/// anchored directly below (or above when near screen bottom) the floating ball.
+pub fn compute_float_ball_menu_pos(ball_pos: (f32, f32), monitors: &[Monitor]) -> (f32, f32) {
+    let specs: Vec<LogicalMonitorSpec> = monitors.iter().map(Into::into).collect();
+    compute_float_ball_menu_pos_specs(ball_pos, &specs)
+}
+
+fn compute_float_ball_menu_pos_specs(
+    ball_pos: (f32, f32),
+    monitors: &[LogicalMonitorSpec],
+) -> (f32, f32) {
+    let (bx, by) = ball_pos;
+    let cx = bx + FLOAT_BALL_SIZE * 0.5;
+    let cy = by + FLOAT_BALL_SIZE * 0.5;
+    let mut mx = cx - FLOAT_BALL_MENU_W * 0.5;
+    let mut my = by + FLOAT_BALL_SIZE + 4.0;
+
+    let monitor = monitors
+        .iter()
+        .find(|m| {
+            let a = m.bounds;
+            cx >= a.x && cx <= a.x + a.w && cy >= a.y && cy <= a.y + a.h
+        })
+        .or_else(|| monitors.iter().find(|m| m.primary))
+        .or_else(|| monitors.first());
+
+    if let Some(m) = monitor {
+        let a = m.work_area;
+        if my + FLOAT_BALL_MENU_H > a.y + a.h - 4.0 {
+            my = by - FLOAT_BALL_MENU_H - 4.0;
+        }
+        mx = mx.clamp(
+            a.x + 6.0,
+            (a.x + a.w - FLOAT_BALL_MENU_W - 6.0).max(a.x + 6.0),
+        );
+        my = my.clamp(
+            a.y + 6.0,
+            (a.y + a.h - FLOAT_BALL_MENU_H - 6.0).max(a.y + 6.0),
+        );
+    }
+    (mx, my)
+}
+
+pub struct FloatBallMenuState {
+    pub shown_at: Option<Instant>,
+    pub was_focused: bool,
+    pub anchor_ball_pos: Option<(f32, f32)>,
+    pub pending_reposition: bool,
+    hwnd_configured: bool,
+}
+
+impl Default for FloatBallMenuState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FloatBallMenuState {
+    pub fn new() -> Self {
+        Self {
+            shown_at: None,
+            was_focused: false,
+            anchor_ball_pos: None,
+            pending_reposition: false,
+            hwnd_configured: false,
+        }
+    }
+
+    pub fn prepare_show(&mut self, ball_pos: (f32, f32)) {
+        self.shown_at = Some(Instant::now());
+        self.was_focused = false;
+        self.anchor_ball_pos = Some(ball_pos);
+        self.pending_reposition = true;
+    }
+
+    pub fn render(&mut self, ui: &mut Ui<'_>, hwnd: Option<isize>) -> FloatBallMenuActions {
+        let mut act = FloatBallMenuActions::default();
+
+        if let Some(h) = hwnd
+            && !self.hwnd_configured
+        {
+            self.hwnd_configured = true;
+            win_util::configure_launcher_window(h, true);
+        }
+
+        if self.pending_reposition
+            && let Some(ball_pos) = self.anchor_ball_pos
+        {
+            self.pending_reposition = false;
+            let monitors = ui.monitors();
+            let (mx, my) = compute_float_ball_menu_pos(ball_pos, monitors);
+            ui.set_window_position(mx, my);
+            if let Some(h) = hwnd {
+                let _ = win_util::force_focus_hwnd(h, true);
+            }
+        }
+
+        if ui.key_pressed(Key::Escape) {
+            act.close_menu = true;
+            return act;
+        }
+
+        let focused_now = match hwnd {
+            Some(h) => win_util::is_hwnd_or_owned_foreground(h),
+            None => ui.window_focused(),
+        };
+        if self.was_focused && !focused_now {
+            let grace_elapsed = self
+                .shown_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(180));
+            if grace_elapsed {
+                self.was_focused = false;
+                act.close_menu = true;
+                return act;
+            }
+        } else if focused_now {
+            self.was_focused = true;
+        } else if self
+            .shown_at
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(280))
+        {
+            // Keep focus alive briefly on show; if user clicked outside before focus settled, close cleanly
+            if !ui.window_focused() {
+                act.close_menu = true;
+                return act;
+            }
+        }
+
+        let t = ui.theme();
+        let dark = t.is_dark();
+        let card_bg = if dark {
+            Color::hex(0x282933).alpha(0.97)
+        } else {
+            Color::hex(0xffffff).alpha(0.98)
+        };
+        let card_border = if dark {
+            Color::hex(0x434657)
+        } else {
+            t.border_strong
+        };
+        let hover_bg = if dark {
+            Color::hex(0x3a3d4d)
+        } else {
+            t.muted
+        };
+        let div_color = if dark {
+            Color::hex(0x3e4152)
+        } else {
+            t.border
+        };
+
+        let render_item = |ui: &mut Ui<'_>, label: &str| -> bool {
+            let (_, resp) = ui
+                .row()
+                .w_fill()
+                .h(32)
+                .px(12)
+                .rounded_md()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(hover_bg))
+                .children_with_response(|ui| {
+                    ui.text(label).font_medium();
+                });
+            if resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            resp.clicked()
+        };
+
+        ui.column()
+            .fill()
+            .px(5)
+            .py(6)
+            .gap(2)
+            .bg(card_bg)
+            .border(1.0, card_border)
+            .children(|ui| {
+                if render_item(ui, "市场") {
+                    act.open_store = true;
+                    act.close_menu = true;
+                }
+                if render_item(ui, "设置") {
+                    act.open_settings = true;
+                    act.close_menu = true;
+                }
+                if render_item(ui, "重启") {
+                    act.restart_app = true;
+                    act.close_menu = true;
+                }
+                ui.row()
+                    .w_fill()
+                    .h(1)
+                    .my(4)
+                    .bg(div_color)
+                    .children(|_| {});
+                if render_item(ui, "隐藏") {
+                    act.hide_ball = true;
+                    act.close_menu = true;
                 }
             });
 
@@ -1764,5 +1986,24 @@ mod tests {
             percent_encode_uri_component("hello world & rust+2026"),
             "hello%20world%20%26%20rust%2B2026"
         );
+    }
+
+    #[test]
+    fn float_ball_menu_pos_stays_inside_monitor_and_flips_above_near_bottom() {
+        let mon = LogicalMonitorSpec {
+            bounds: Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            work_area: Rect::new(0.0, 0.0, 1920.0, 1040.0),
+            scale: 1.0,
+            primary: true,
+        };
+        // Normal middle-right ball -> menu appears directly below ball and stays inside right edge
+        let (mx, my) = compute_float_ball_menu_pos_specs((1850.0, 400.0), &[mon]);
+        assert!(mx >= 6.0 && mx + FLOAT_BALL_MENU_W <= 1920.0 - 5.9);
+        assert!((my - (400.0 + FLOAT_BALL_SIZE + 4.0)).abs() < 0.5);
+
+        // Near bottom edge -> menu flips above ball cleanly
+        let (_, my_bot) = compute_float_ball_menu_pos_specs((1850.0, 960.0), &[mon]);
+        assert!(my_bot < 960.0);
+        assert!(my_bot + FLOAT_BALL_MENU_H <= 960.0);
     }
 }

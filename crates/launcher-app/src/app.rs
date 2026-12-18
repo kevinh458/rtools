@@ -27,9 +27,10 @@ use crate::panel_ui::PanelUiState;
 use crate::settings_ui::{SettingsTab, SettingsViewState};
 use crate::store_ui::StoreUiState;
 use crate::super_panel::{
-    FLOAT_BALL_SIZE, FloatBallState, SUPER_PANEL_H, SUPER_PANEL_W, SuperPanelState,
-    canonical_super_panel_item_id, compute_cursor_monitor_center_pos, contains_super_panel_kind,
-    default_float_ball_pos, default_float_ball_pos_in_rect, float_ball_window,
+    FLOAT_BALL_MENU_H, FLOAT_BALL_MENU_W, FLOAT_BALL_SIZE, FloatBallMenuState, FloatBallState,
+    SUPER_PANEL_H, SUPER_PANEL_W, SuperPanelState, canonical_super_panel_item_id,
+    compute_cursor_monitor_center_pos, contains_super_panel_kind, default_float_ball_pos,
+    default_float_ball_pos_in_rect, float_ball_menu_window, float_ball_window,
     is_float_ball_pos_in_rect, is_float_ball_pos_visible, is_logical_rect_visible,
     super_panel_kind_eq, super_panel_window,
 };
@@ -266,12 +267,14 @@ pub struct RToolsApp {
     tray: Option<Tray>,
     desktop_initialized: bool,
     logo_bitmap: Bitmap,
+    avatar_bitmap: Bitmap,
 
     // Persistent user settings & Settings/Store/FloatBall/SuperPanel UI state
     settings: AppSettings,
     settings_view: SettingsViewState,
     store_ui: StoreUiState,
     float_ball: FloatBallState,
+    float_ball_menu: FloatBallMenuState,
     super_panel: SuperPanelState,
     applied_accent: AccentPreset,
     applied_appearance: AppearanceMode,
@@ -280,6 +283,10 @@ pub struct RToolsApp {
     // Floating Ball & Super Panel orchestration flags
     want_sync_float_ball: bool,
     want_reset_float_ball_pos: bool,
+    want_open_float_ball_menu: Option<(f32, f32)>,
+    want_hide_float_ball_menu: bool,
+    want_open_host_tab: Option<(HostCenterTab, Option<SettingsTab>)>,
+    want_restart_app: bool,
     want_sync_mouse_hook: bool,
     want_open_super_panel: Option<(i32, i32, Option<String>)>,
     want_hide_super_panel: bool,
@@ -442,16 +449,22 @@ impl RToolsApp {
             tray: None,
             desktop_initialized: false,
             logo_bitmap: icon_util::generate_rtools_bitmap(48),
+            avatar_bitmap: icon_util::load_user_avatar_bitmap(&settings.user_avatar),
             settings,
             settings_view: SettingsViewState::new(),
             store_ui: StoreUiState::new(),
             float_ball: FloatBallState::new(),
+            float_ball_menu: FloatBallMenuState::new(),
             super_panel: SuperPanelState::new(),
             applied_accent,
             applied_appearance,
             last_known_ui_dark,
             want_sync_float_ball: true,
             want_reset_float_ball_pos: false,
+            want_open_float_ball_menu: None,
+            want_hide_float_ball_menu: false,
+            want_open_host_tab: None,
+            want_restart_app: false,
             want_sync_mouse_hook: true,
             want_open_super_panel: None,
             want_hide_super_panel: false,
@@ -1285,7 +1298,40 @@ impl RToolsApp {
             }
         } else if is_open {
             app.close_window(fb);
+            let fbm = float_ball_menu_window();
+            if app.windows().contains(&fbm) {
+                app.close_window(fbm);
+            }
         }
+    }
+
+    fn open_float_ball_menu_at(&mut self, app: &mut AppControl<'_>, bx: f32, by: f32) {
+        let fbm = float_ball_menu_window();
+        self.float_ball_menu.prepare_show((bx, by));
+        if !app.windows().contains(&fbm) {
+            let opts = Options::new("RTools 悬浮球菜单")
+                .size(FLOAT_BALL_MENU_W, FLOAT_BALL_MENU_H)
+                .decorations(false)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .resizable(false);
+            app.open_window(fbm, opts);
+        } else {
+            app.show_window(fbm);
+            app.focus_window(fbm);
+        }
+    }
+
+    fn restart_self(&mut self, app: &mut AppControl<'_>) {
+        self.run_exit_cleanup();
+        // Drop single-instance guard before spawning the replacement process so handoff succeeds cleanly
+        self.instance = None;
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new(exe)
+                .arg("--restart-wait")
+                .spawn();
+        }
+        app.quit();
     }
 
     fn open_super_panel_at(
@@ -1348,6 +1394,7 @@ impl RToolsApp {
                 .separator()
                 .item(TrayItem::new("theme", "切换深色 / 浅色外观"))
                 .separator()
+                .item(TrayItem::new("restart", "重启 RTools"))
                 .item(TrayItem::new("quit", "退出 RTools"));
             tray.set_tooltip("RTools · 轻量极速桌面启动器");
             tray.set_menu(&menu);
@@ -1359,8 +1406,10 @@ impl RToolsApp {
             inst.wake_with(app.waker());
         }
 
-        // Non-blocking background check for newer RTools releases on GitHub / Cloudflare CDN
-        self.settings_view.trigger_update_check(Some(app.waker()));
+        // Schedule non-blocking background update check shortly after boot (avoids cold-boot Wi-Fi race)
+        if self.settings.auto_check_update {
+            self.settings_view.next_auto_update_check = Instant::now() + Duration::from_secs(6);
+        }
 
         // Auto cloud sync on startup when enabled
         if self.settings.cloud_sync.auto_sync
@@ -1370,13 +1419,15 @@ impl RToolsApp {
                 .trigger_cloud_sync(&self.settings, Some(app.waker()));
         }
 
-        // Lightweight background wakeup timer so idle plugin update checks run reliably even while hidden in tray
+        // Lightweight background wakeup timer so automatic host & plugin update checks run reliably even while hidden in tray
         let idle_waker = app.waker();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(9));
+            std::thread::sleep(Duration::from_secs(6));
+            idle_waker.wake();
+            std::thread::sleep(Duration::from_secs(3));
             idle_waker.wake();
             loop {
-                std::thread::sleep(Duration::from_secs(30 * 60));
+                std::thread::sleep(Duration::from_secs(5 * 60));
                 idle_waker.wake();
             }
         });
@@ -2753,7 +2804,8 @@ impl RToolsApp {
         let act = self.store_ui.render(
             ui,
             &mut self.settings,
-            &self.logo_bitmap,
+            &self.avatar_bitmap,
+            self.settings_view.has_app_update(),
             &self.dynamic_plugins,
             self.remote_registry.as_ref(),
             &mut self.store_settings,
@@ -2875,12 +2927,17 @@ impl RToolsApp {
             ui,
             &mut self.settings,
             &self.logo_bitmap,
+            &self.avatar_bitmap,
             self.app_index.count(),
             self.app_index.is_scanning(),
             &self.dynamic_plugins,
             &self.store_settings.mirror_prefix,
             waker.clone(),
         );
+        if act.avatar_reset {
+            self.avatar_bitmap = icon_util::load_user_avatar_bitmap("");
+            ui.request_repaint();
+        }
         if act.hotkey_changed {
             self.want_hotkey_reload = true;
         }
@@ -3911,6 +3968,21 @@ impl App for RToolsApp {
                 app.hide_window(sp);
             }
         }
+        if let Some((bx, by)) = self.want_open_float_ball_menu.take() {
+            self.open_float_ball_menu_at(app, bx, by);
+        }
+        if self.want_hide_float_ball_menu {
+            self.want_hide_float_ball_menu = false;
+            let fbm = float_ball_menu_window();
+            if app.windows().contains(&fbm) {
+                app.hide_window(fbm);
+            }
+        }
+        if self.want_restart_app {
+            self.want_restart_app = false;
+            self.restart_self(app);
+            return;
+        }
         self.panel_waker = Some(app.waker());
         if let Some(pid) = self.want_open_plugin_from_panel.take()
             && let Some(idx) = self
@@ -3972,10 +4044,23 @@ impl App for RToolsApp {
                 .map(|d| d.window);
             self.show_toast_in(host_dw, sync_msg);
         }
+        if let Some(new_avatar) = self.settings_view.take_updated_avatar() {
+            self.avatar_bitmap = new_avatar;
+        }
         if self.settings_view.want_quit_for_update {
             self.run_exit_cleanup();
             app.quit();
             return;
+        }
+
+        // Background automatic host software update check (initial check 6s after boot, retries in 5m on error, then every 30m)
+        if self.settings.auto_check_update
+            && !self.settings_view.update_checking
+            && !self.settings_view.update_downloading
+            && Instant::now() >= self.settings_view.next_auto_update_check
+        {
+            self.settings_view
+                .trigger_update_check_ex(true, Some(app.waker()));
         }
 
         // Background idle automatic plugin update check (initial check 8s after boot, then every 30 min when idle)
@@ -4060,12 +4145,31 @@ impl App for RToolsApp {
                 "theme" => {
                     self.toggle_appearance_mode();
                 }
+                "restart" => {
+                    self.restart_self(app);
+                    return;
+                }
                 "quit" => {
                     self.run_exit_cleanup();
                     app.quit();
                     return;
                 }
                 _ => {}
+            }
+        }
+
+        if let Some((host_tab, settings_subtab)) = self.want_open_host_tab.take() {
+            if let Some(sub) = settings_subtab {
+                self.settings_view.active_tab = sub;
+                if sub == SettingsTab::MyData {
+                    self.settings_view.stats_dirty = true;
+                }
+            }
+            if host_tab == HostCenterTab::Store {
+                self.store_ui.selected_plugin_id = None;
+            }
+            if !self.enter_host_center(host_tab, Some(app.waker())) {
+                show_and_focus = true;
             }
         }
 
@@ -4280,7 +4384,7 @@ impl App for RToolsApp {
             return;
         }
 
-        // Dispatch secondary windows: Floating Ball & Super Panel
+        // Dispatch secondary windows: Floating Ball, Floating Ball Menu & Super Panel
         if cur_win == float_ball_window() {
             let act = self.float_ball.render(ui, &self.logo_bitmap);
             if let Some(pos) = act.pos_changed {
@@ -4288,13 +4392,38 @@ impl App for RToolsApp {
                 let _ = self.settings.save();
             }
             if act.toggle_main {
+                self.want_hide_float_ball_menu = true;
                 self.want_toggle_main_from_ball = true;
                 ui.waker().wake();
             }
-            if act.open_super_panel {
-                let (cx, cy) = win_util::cursor_pos().unwrap_or((600, 400));
-                self.want_open_super_panel = Some((cx, cy, None));
+            if let Some(pos) = act.open_context_menu {
+                self.want_open_float_ball_menu = Some(pos);
                 ui.waker().wake();
+            }
+            return;
+        }
+
+        if cur_win == float_ball_menu_window() {
+            let hwnd = extract_hwnd(ui);
+            let act = self.float_ball_menu.render(ui, hwnd);
+            if act.open_store {
+                self.want_open_host_tab = Some((HostCenterTab::Store, None));
+                ui.waker().wake();
+            } else if act.open_settings {
+                self.want_open_host_tab = Some((HostCenterTab::Settings, Some(SettingsTab::General)));
+                ui.waker().wake();
+            } else if act.restart_app {
+                self.want_restart_app = true;
+                ui.waker().wake();
+            } else if act.hide_ball {
+                self.settings.float_ball_enabled = false;
+                let _ = self.settings.save();
+                self.want_sync_float_ball = true;
+                ui.waker().wake();
+            }
+            if act.close_menu {
+                self.want_hide_float_ball_menu = true;
+                ui.hide_window();
             }
             return;
         }
@@ -4749,10 +4878,11 @@ impl App for RToolsApp {
                                 self.want_focus_input = true;
                             }
 
-                            // Right-side RTools brand icon button (click -> quick secondary menu / settings)
-                            let has_any_update = self.settings_view.has_app_update()
-                                || self.updatable_plugin_count() > 0;
-                            let mut logo_box = ui
+                            // Right-side user circular avatar button (click -> directly enter Plugin Marketplace, matching uTools)
+                            let upd_plugins = self.updatable_plugin_count();
+                            let has_app_upd = self.settings_view.has_app_update();
+                            let has_any_update = has_app_upd || upd_plugins > 0;
+                            let mut avatar_box = ui
                                 .row()
                                 .size(36, 36)
                                 .rounded_full()
@@ -4760,76 +4890,32 @@ impl App for RToolsApp {
                                 .justify_center()
                                 .hover(|s| s.bg(t.muted));
                             if has_any_update {
-                                logo_box = logo_box.border(1.5, t.accent.alpha(0.75));
+                                avatar_box = avatar_box.border(1.8, t.accent);
                             }
-                            let (_, logo_resp) = logo_box.children_with_response(|ui| {
-                                ui.image(&self.logo_bitmap).size(26, 26);
+                            let (_, avatar_resp) = avatar_box.children_with_response(|ui| {
+                                ui.image(&self.avatar_bitmap).size(30, 30);
                             });
-                            if logo_resp.hovered() {
+                            if avatar_resp.hovered() {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
-                            ui.tooltip(
-                                &logo_resp,
-                                if has_any_update {
-                                    "RTools 快捷菜单（有可用更新）"
+                            let avatar_tip = if let Some(ver) = self.settings_view.latest_update_version() {
+                                if upd_plugins > 0 {
+                                    format!(
+                                        "进入插件应用市场（发现主程序 v{ver} 及 {upd_plugins} 个插件可更新）"
+                                    )
                                 } else {
-                                    "RTools 快捷菜单（管理中心 / 应用市场）"
-                                },
-                            );
-                            let upd_plugins = self.updatable_plugin_count();
-                            let has_app_upd = self.settings_view.has_app_update();
-                            ui.dropdown_menu(&logo_resp)
-                                .align(Align::End)
-                                .children(|ui| {
-                                    let market_label = if upd_plugins > 0 {
-                                        format!("插件应用市场（{upd_plugins} 个可更新）")
-                                    } else {
-                                        "插件应用市场".to_string()
-                                    };
-                                    if ui
-                                        .menu_item(market_label)
-                                        .icon(IconName::Package)
-                                        .clicked()
-                                    {
-                                        self.store_ui.selected_plugin_id = None;
-                                        self.enter_host_center(HostCenterTab::Store, waker.clone());
-                                    }
-                                    let settings_label = if has_app_upd {
-                                        "管理中心与设置（发现主程序新版）"
-                                    } else {
-                                        "管理中心与偏好设置"
-                                    };
-                                    if ui
-                                        .menu_item(settings_label)
-                                        .icon(IconName::Settings)
-                                        .clicked()
-                                    {
-                                        if has_app_upd {
-                                            self.settings_view.active_tab = SettingsTab::About;
-                                        }
-                                        self.enter_host_center(
-                                            HostCenterTab::Settings,
-                                            waker.clone(),
-                                        );
-                                    }
-                                    ui.menu_separator();
-                                    if ui
-                                        .menu_item("刷新系统应用索引")
-                                        .icon(IconName::Refresh)
-                                        .clicked()
-                                    {
-                                        self.app_index.trigger_rescan(waker.clone());
-                                        self.show_toast("正在重新扫描系统与已安装应用…");
-                                    }
-                                    let theme_label = if self.effective_dark_mode() {
-                                        "切换浅色外观"
-                                    } else {
-                                        "切换深色外观"
-                                    };
-                                    if ui.menu_item(theme_label).icon(IconName::Sun).clicked() {
-                                        self.toggle_appearance_mode();
-                                    }
-                                });
+                                    format!("进入插件应用市场（发现 RTools 新版本 v{ver}）")
+                                }
+                            } else if upd_plugins > 0 {
+                                format!("进入插件应用市场（{upd_plugins} 个插件可更新）")
+                            } else {
+                                "进入插件应用市场（左下角可进入个人中心与设置）".to_string()
+                            };
+                            ui.tooltip(&avatar_resp, avatar_tip);
+                            if avatar_resp.clicked() {
+                                self.store_ui.selected_plugin_id = None;
+                                self.enter_host_center(HostCenterTab::Store, waker.clone());
+                            }
                         }
                         ViewMode::DynamicPlugin(idx) => {
                             let Some(dp) = self.dynamic_plugins.get(idx) else {
@@ -5139,7 +5225,7 @@ impl App for RToolsApp {
 
                 match self.mode {
                     ViewMode::Home => {
-                        self.render_home(ui, waker);
+                        self.render_home(ui, waker.clone());
                     }
                     ViewMode::DynamicPlugin(idx) => {
                         self.render_dynamic_plugin(idx, ui);
@@ -5149,6 +5235,61 @@ impl App for RToolsApp {
                     }
                     ViewMode::Settings => {
                         self.render_settings_body(ui, waker.clone(), None);
+                    }
+                }
+
+                // Compact auto-detected host update banner on Home view
+                if matches!(self.mode, ViewMode::Home)
+                    && !self.settings_view.update_banner_dismissed
+                    && let Some(new_ver) = self
+                        .settings_view
+                        .latest_update_version()
+                        .map(str::to_string)
+                {
+                    let mut go_update = false;
+                    let mut dismiss = false;
+                    ui.separator();
+                    ui.row()
+                        .w_fill()
+                        .px(14)
+                        .py(6)
+                        .gap(8)
+                        .bg(t.accent.alpha(0.10))
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Download)
+                                .size(14)
+                                .text_color(t.accent);
+                            ui.text(format_args!(
+                                "自动检测到 RTools 新版本 v{new_ver}，可一键热更新"
+                            ))
+                            .text_sm()
+                            .font_medium()
+                            .w_fill()
+                            .truncate();
+                            if ui.button("立即更新").primary().small().clicked() {
+                                go_update = true;
+                            }
+                            let close_r = ui
+                                .button("")
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .ghost()
+                                .small()
+                                .tooltip("本次忽略提醒")
+                                .response();
+                            if close_r.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if close_r.clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    if go_update {
+                        self.settings_view.active_tab = SettingsTab::About;
+                        self.enter_host_center(HostCenterTab::Settings, waker.clone());
+                    } else if dismiss {
+                        self.settings_view.update_banner_dismissed = true;
                     }
                 }
 
