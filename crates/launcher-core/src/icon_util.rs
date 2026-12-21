@@ -245,6 +245,51 @@ pub fn get_system_app_icon(exe_or_uri: &str) -> Option<Bitmap> {
             return Some(b);
         }
     }
+    let is_pwsh = exe_or_uri.eq_ignore_ascii_case("pwsh.exe")
+        || Path::new(exe_or_uri)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|f| f.eq_ignore_ascii_case("pwsh.exe"));
+    if is_pwsh {
+        // Real on-disk MSI/portable pwsh.exe (non-zero size) carries its embedded native icon directly.
+        if std::fs::metadata(exe_or_uri)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+            && let Some(b) = get_path_icon(exe_or_uri)
+        {
+            return Some(b);
+        }
+        // Microsoft Store MSIX package exposes a crisp high-DPI icon via AppsFolder PIDL.
+        for app_id in [
+            "Microsoft.PowerShell_8wekyb3d8bbwe!App",
+            "Microsoft.PowerShellPreview_8wekyb3d8bbwe!App",
+        ] {
+            if let Some(b) = get_uwp_app_icon(app_id) {
+                return Some(b);
+            }
+        }
+        for c in [
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Program Files\PowerShell\7-preview\pwsh.exe",
+            r"C:\Program Files (x86)\PowerShell\7\pwsh.exe",
+        ] {
+            if Path::new(c).exists()
+                && let Some(b) = get_path_icon(c)
+            {
+                return Some(b);
+            }
+        }
+        if let Some(b) = get_path_icon(exe_or_uri) {
+            return Some(b);
+        }
+    }
+
+    if Path::new(exe_or_uri).is_absolute()
+        && Path::new(exe_or_uri).exists()
+        && let Some(bmp) = get_path_icon(exe_or_uri)
+    {
+        return Some(bmp);
+    }
 
     let candidates = [
         format!(r"C:\Windows\System32\{exe_or_uri}"),

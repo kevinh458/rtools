@@ -303,12 +303,16 @@ pub fn open_terminal_at(path: &str, is_dir: bool) -> Result<(), String> {
         return Ok(());
     }
     let escaped = dir.replace('\'', "''");
+    let set_loc = format!("Set-Location -LiteralPath '{escaped}'");
+    if Command::new("pwsh.exe")
+        .args(["-NoExit", "-Command", &set_loc])
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
     Command::new("powershell.exe")
-        .args([
-            "-NoExit",
-            "-Command",
-            &format!("Set-Location -LiteralPath '{escaped}'"),
-        ])
+        .args(["-NoExit", "-Command", &set_loc])
         .spawn()
         .map_err(|e| format!("无法打开终端: {e}"))?;
     Ok(())

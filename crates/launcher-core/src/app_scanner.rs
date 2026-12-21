@@ -103,7 +103,7 @@ impl AppEntry {
                 }
             }
             LaunchTarget::Command { exe, .. } => {
-                if Path::new(exe).exists() {
+                if executable_entry_exists(Path::new(exe)) {
                     win_util::reveal_in_explorer(exe)
                 } else {
                     // Try resolving system executables in System32
@@ -592,15 +592,56 @@ fn scan_all_apps(
     }
 
     // 3. UWP / Microsoft Store / Windows Start Apps
-    for uwp in scan_uwp_start_apps() {
+    merge_uwp_apps_into_scanned(scan_uwp_start_apps(), &mut all, &mut seen_names);
+
+    all
+}
+
+fn is_powershell7_uwp(entry: &AppEntry) -> bool {
+    matches!(
+        &entry.target,
+        LaunchTarget::UwpAppId(id)
+            if id.to_ascii_lowercase().starts_with("microsoft.powershell")
+    )
+}
+
+fn merge_uwp_apps_into_scanned(
+    uwp_apps: Vec<AppEntry>,
+    all: &mut Vec<AppEntry>,
+    seen_names: &mut HashSet<String>,
+) {
+    for uwp in uwp_apps {
         let key = uwp.name.to_lowercase();
         if !seen_names.contains(&key) {
             seen_names.insert(key);
             all.push(uwp);
+        } else if is_powershell7_uwp(&uwp) {
+            // If built-in "PowerShell" fell back to legacy Windows PowerShell 5.1
+            // (e.g. Store pwsh.exe App Execution Alias is disabled), upgrade it in place
+            // to the installed Store PowerShell 7 app instead of dropping it on name dedup.
+            if let Some(existing) = all.iter_mut().find(|e| {
+                e.id == "sys:PowerShell"
+                    && matches!(
+                        &e.target,
+                        LaunchTarget::Command { exe, .. }
+                            if exe.eq_ignore_ascii_case("powershell.exe")
+                    )
+            }) {
+                existing.subtitle = "PowerShell 7 (Store)".to_string();
+                existing.target = uwp.target;
+                existing.tokens = SearchTokens::new(
+                    "PowerShell",
+                    &[
+                        "powershell".to_string(),
+                        "pwsh".to_string(),
+                        "ps7".to_string(),
+                        "ps1".to_string(),
+                        "shell".to_string(),
+                    ],
+                );
+            }
         }
     }
-
-    all
 }
 
 fn scan_shortcuts_recursive(
@@ -762,12 +803,81 @@ fn add_common_app_aliases(name: &str, aliases: &mut Vec<String>) {
         &["postman", "api"]
     } else if lower.contains("apifox") {
         &["apifox", "api"]
+    } else if lower.contains("powershell") && !lower.contains("5.1") && !lower.contains("ise") {
+        &["pwsh", "ps7", "ps1", "shell"]
+    } else if lower.contains("powershell") {
+        &["ps1", "shell"]
     } else {
         &[]
     };
     for &a in extra {
         aliases.push(a.to_string());
     }
+}
+
+fn executable_entry_exists(path: &Path) -> bool {
+    if path.is_file() {
+        return true;
+    }
+    // Windows Store App Execution Aliases (e.g. %LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe)
+    // are 0-byte IO_REPARSE_TAG_APPEXECLINK reparse points whose `fs::metadata` / `is_file`
+    // can fail with ERROR_CANT_ACCESS_FILE; `symlink_metadata` reliably detects them.
+    std::fs::symlink_metadata(path)
+        .map(|m| !m.is_dir())
+        .unwrap_or(false)
+}
+
+fn find_pwsh_executable_in(
+    path_var: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+    program_files_x86: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let candidate = dir.join("pwsh.exe");
+            if executable_entry_exists(&candidate) {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    let mut fallbacks = Vec::new();
+    if let Some(pf) = program_files {
+        let base = PathBuf::from(pf).join("PowerShell");
+        fallbacks.push(base.join("7").join("pwsh.exe"));
+        fallbacks.push(base.join("7-preview").join("pwsh.exe"));
+    }
+    if let Some(pf86) = program_files_x86 {
+        fallbacks.push(PathBuf::from(pf86).join("PowerShell").join("7").join("pwsh.exe"));
+    }
+    if let Some(local) = local_app_data {
+        fallbacks.push(
+            PathBuf::from(local)
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("pwsh.exe"),
+        );
+    }
+
+    for candidate in fallbacks {
+        if executable_entry_exists(&candidate) {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn find_pwsh_executable() -> Option<String> {
+    find_pwsh_executable_in(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("ProgramFiles").as_deref(),
+        std::env::var_os("ProgramFiles(x86)").as_deref(),
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+    )
 }
 
 fn builtin_system_apps() -> Vec<AppEntry> {
@@ -801,9 +911,34 @@ fn builtin_system_apps() -> Vec<AppEntry> {
         ("启动项管理", "开机自启动应用", &["startup", "qdx", "autostart"], "uri:ms-settings:startupapps"),
     ];
 
+    let pwsh_exe = find_pwsh_executable();
+
     specs
         .iter()
         .map(|(name, sub, kws, spec)| {
+            if *name == "PowerShell"
+                && let Some(ref pwsh_path) = pwsh_exe
+            {
+                let aliases = vec![
+                    "powershell".to_string(),
+                    "pwsh".to_string(),
+                    "ps7".to_string(),
+                    "ps1".to_string(),
+                    "shell".to_string(),
+                ];
+                return AppEntry {
+                    id: "sys:PowerShell".to_string(),
+                    name: "PowerShell".to_string(),
+                    subtitle: "PowerShell 7 (pwsh)".to_string(),
+                    kind: AppKind::System,
+                    target: LaunchTarget::Command {
+                        exe: pwsh_path.clone(),
+                        args: Vec::new(),
+                    },
+                    tokens: SearchTokens::new("PowerShell", &aliases),
+                };
+            }
+
             let target = if let Some(exe) = spec.strip_prefix("exe:") {
                 LaunchTarget::Command {
                     exe: exe.to_string(),
@@ -1008,5 +1143,86 @@ mod tests {
             1,
             "local launch item should deduplicate matching base entry"
         );
+    }
+
+    #[test]
+    fn find_pwsh_prefers_path_and_falls_back_to_standard_locations() {
+        let root = std::env::temp_dir().join(format!(
+            "rtools_pwsh_test_{}_{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let path_dir = root.join("custom_bin");
+        let pf_dir = root.join("ProgramFiles");
+        let pf_pwsh = pf_dir.join("PowerShell").join("7").join("pwsh.exe");
+        let path_pwsh = path_dir.join("pwsh.exe");
+
+        std::fs::create_dir_all(pf_pwsh.parent().unwrap()).unwrap();
+        std::fs::write(&pf_pwsh, b"").unwrap();
+
+        // Fallback to ProgramFiles\PowerShell\7\pwsh.exe when not in PATH
+        let found_pf = find_pwsh_executable_in(
+            Some(path_dir.as_os_str()),
+            Some(pf_dir.as_os_str()),
+            None,
+            None,
+        );
+        assert_eq!(
+            found_pf.as_deref(),
+            Some(pf_pwsh.to_string_lossy().as_ref())
+        );
+
+        // Prefer PATH entry when present
+        std::fs::create_dir_all(&path_dir).unwrap();
+        std::fs::write(&path_pwsh, b"").unwrap();
+        let found_path = find_pwsh_executable_in(
+            Some(path_dir.as_os_str()),
+            Some(pf_dir.as_os_str()),
+            None,
+            None,
+        );
+        assert_eq!(
+            found_path.as_deref(),
+            Some(path_pwsh.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn uwp_powershell7_upgrades_legacy_builtin_when_pwsh_alias_missing() {
+        let mut all = vec![AppEntry {
+            id: "sys:PowerShell".to_string(),
+            name: "PowerShell".to_string(),
+            subtitle: "Windows PowerShell".to_string(),
+            kind: AppKind::System,
+            target: LaunchTarget::Command {
+                exe: "powershell.exe".to_string(),
+                args: Vec::new(),
+            },
+            tokens: SearchTokens::new(
+                "PowerShell",
+                &["powershell".to_string(), "ps1".to_string()],
+            ),
+        }];
+        let mut seen: HashSet<String> = ["powershell".to_string()].into_iter().collect();
+        let uwp = vec![AppEntry {
+            id: "uwp:Microsoft.PowerShell_8wekyb3d8bbwe!App".to_string(),
+            name: "PowerShell".to_string(),
+            subtitle: "Windows 应用 · Microsoft.PowerShell_8wekyb3d8bbwe!App".to_string(),
+            kind: AppKind::Uwp,
+            target: LaunchTarget::UwpAppId("Microsoft.PowerShell_8wekyb3d8bbwe!App".to_string()),
+            tokens: SearchTokens::new("PowerShell", &[]),
+        }];
+
+        merge_uwp_apps_into_scanned(uwp, &mut all, &mut seen);
+
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "sys:PowerShell");
+        assert!(matches!(
+            &all[0].target,
+            LaunchTarget::UwpAppId(id) if id == "Microsoft.PowerShell_8wekyb3d8bbwe!App"
+        ));
+        assert!(all[0].tokens.score("pwsh").is_some());
     }
 }
