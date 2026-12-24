@@ -5,7 +5,8 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::db::PluginDb;
@@ -422,12 +423,13 @@ impl AppIndex {
     }
 
     /// Records usage of either an application (`id`) or a plugin (`"plugin:<id>"`) for smart ranking.
+    /// Updates in-memory stats immediately and persists to disk asynchronously on a dedicated
+    /// serialized background writer thread so launching never blocks the UI thread.
     pub fn record_launch(&mut self, id: &str) {
         *self.usage.counts.entry(id.to_string()).or_insert(0) += 1;
         self.usage.last_used_ms.insert(id.to_string(), now_ms());
         self.version.fetch_add(1, Ordering::Relaxed);
-        let db = PluginDb::new("rtools-core");
-        let _ = db.set_item("usage_stats", &self.usage);
+        persist_usage_stats_async(self.usage.clone());
     }
 
     /// Returns the combined frequency + recency ranking boost for any item ID (app or plugin).
@@ -483,6 +485,26 @@ impl Default for AppIndex {
     fn default() -> Self {
         Self::new(Vec::new(), true, Vec::new())
     }
+}
+
+fn persist_usage_stats_async(snapshot: UsageStats) {
+    static USAGE_SAVE_TX: OnceLock<Sender<UsageStats>> = OnceLock::new();
+    let tx = USAGE_SAVE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<UsageStats>();
+        let _ = std::thread::Builder::new()
+            .name("rtools-usage-save".to_string())
+            .spawn(move || {
+                while let Ok(mut latest) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        latest = newer;
+                    }
+                    let db = PluginDb::new("rtools-core");
+                    let _ = db.set_item("usage_stats", &latest);
+                }
+            });
+        tx
+    });
+    let _ = tx.send(snapshot);
 }
 
 fn now_ms() -> i64 {

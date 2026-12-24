@@ -10,7 +10,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
@@ -18,6 +20,9 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetDC, GetDeviceCaps, GetMonitorInfoW, GetPixel, HDC, HMONITOR,
     LOGPIXELSX, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromPoint, ReleaseDC,
+};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
@@ -46,7 +51,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetAncestor, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW,
     GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, HHOOK,
     HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, IsWindowVisible, KBDLLHOOKSTRUCT, LWA_ALPHA, MSG,
-    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_RESTORE, SW_SHOWNORMAL,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SW_HIDE, SW_RESTORE,
+    SW_SHOWNORMAL,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetCursorPos,
     SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos,
     SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
@@ -115,8 +121,53 @@ pub fn read_clipboard_text() -> Option<String> {
     read_clipboard_text_checked().ok().flatten()
 }
 
+struct ComStaGuard(bool);
+
+impl ComStaGuard {
+    fn init() -> Self {
+        let hr = unsafe {
+            CoInitializeEx(
+                std::ptr::null(),
+                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+            )
+        };
+        Self(hr == S_OK || hr == S_FALSE)
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Grants foreground activation rights to any process (such as a newly launched app)
+/// while the launcher still holds foreground status.
+pub fn allow_set_foreground_any() {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+/// Immediately hides a Win32 window via `ShowWindow(SW_HIDE)` without waiting for the
+/// current UI render frame to finish presenting. Always pair with framework `hide_window()`
+/// so winit's internal visibility state stays synchronized.
+pub fn hide_hwnd_now(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    unsafe {
+        let _ = ShowWindow(hwnd_raw as HWND, SW_HIDE);
+    }
+}
+
 /// Opens a file, folder, URL, or executable directly via Win32 `ShellExecuteW`
 /// (bypassing `cmd.exe` to prevent `&`/`|`/`^`/`%` URL truncation and command injection).
+/// Initializes STA COM on demand so it is safe to call from background worker threads.
 pub fn shell_open(target: &str) -> Result<(), String> {
     let trimmed = target.trim();
     if trimmed.is_empty() {
@@ -125,6 +176,7 @@ pub fn shell_open(target: &str) -> Result<(), String> {
     if trimmed.contains('\0') {
         return Err("打开失败: 目标包含非法空字符".to_string());
     }
+    let _com = ComStaGuard::init();
     let target_w = to_wide(trimmed);
     let ret = unsafe {
         ShellExecuteW(

@@ -1114,15 +1114,12 @@ impl SuperPanelState {
             let encoded = percent_encode_uri_component(&en_text);
             let url = format!("https://cn.bing.com/dict/search?q={encoded}");
             let preview: String = en_text.chars().take(28).collect();
+            win_util::allow_set_foreground_any();
             act.hide_panel = true;
-            match win_util::shell_open(&url) {
-                Ok(()) => {
-                    act.toast = Some(format!("正在翻译：{preview}"));
-                }
-                Err(e) => {
-                    act.toast = Some(e);
-                }
-            }
+            act.toast = Some(format!("正在翻译：{preview}"));
+            std::thread::spawn(move || {
+                let _ = win_util::shell_open(&url);
+            });
             return;
         }
 
@@ -1171,8 +1168,11 @@ impl SuperPanelState {
                         let _ = win_util::spawn_detached("notepad.exe", &[]);
                     }
                     "screenshot" | "screenshot_pin" => {
+                        win_util::allow_set_foreground_any();
                         act.hide_panel = true;
-                        let _ = win_util::shell_open("ms-screenclip:");
+                        std::thread::spawn(|| {
+                            let _ = win_util::shell_open("ms-screenclip:");
+                        });
                     }
                     "color_picker" => {
                         self.sub_mode = PanelSubMode::ColorPicker;
@@ -1187,10 +1187,12 @@ impl SuperPanelState {
                     act.launch_plugin_id = Some(plugin_id.clone());
                 }
                 SuperPanelItemKind::LocalFile(ref path) => {
+                    win_util::allow_set_foreground_any();
                     act.hide_panel = true;
-                    if let Err(e) = win_util::shell_open(path) {
-                        act.toast = Some(e);
-                    }
+                    let target = path.clone();
+                    std::thread::spawn(move || {
+                        let _ = win_util::shell_open(&target);
+                    });
                 }
             }
         }

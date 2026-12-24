@@ -254,6 +254,7 @@ enum StoreBgEvent {
         succeeded: usize,
         failed: Vec<String>,
     },
+    LaunchError(String),
 }
 
 pub struct RToolsApp {
@@ -1520,11 +1521,12 @@ impl RToolsApp {
         self.was_window_focused = false;
         self.clear_ephemeral_clipboard_on_hide();
         self.apply_kill_on_exit_if_needed();
-        self.persist_window_pos_if_dirty();
         if let Some(hwnd) = self.main_hwnd {
+            win_util::hide_hwnd_now(hwnd);
             win_util::set_window_alpha(hwnd, 255, true);
         }
         app.hide_window(Window::MAIN);
+        self.persist_window_pos_if_dirty();
     }
 
     fn hide_main_in_ui(&mut self, ui: &mut Ui<'_>) {
@@ -1536,11 +1538,12 @@ impl RToolsApp {
         self.was_window_focused = false;
         self.clear_ephemeral_clipboard_on_hide();
         self.apply_kill_on_exit_if_needed();
-        self.persist_window_pos_if_dirty();
         if let Some(hwnd) = self.main_hwnd {
+            win_util::hide_hwnd_now(hwnd);
             win_util::set_window_alpha(hwnd, 255, true);
         }
         ui.hide_window();
+        self.persist_window_pos_if_dirty();
     }
 
     fn run_exit_cleanup(&mut self) {
@@ -2040,6 +2043,22 @@ impl RToolsApp {
         }
     }
 
+    fn spawn_async_app_action<F>(&self, waker: Option<Waker>, action: F)
+    where
+        F: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        let tx = self.store_tx.clone();
+        let wake = waker.or_else(|| self.panel_waker.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = action() {
+                let _ = tx.send(StoreBgEvent::LaunchError(e));
+                if let Some(w) = wake {
+                    w.wake();
+                }
+            }
+        });
+    }
+
     fn execute_grid_action(&mut self, action: GridAction, waker: Option<Waker>) {
         match action {
             GridAction::DynamicPlugin {
@@ -2052,18 +2071,18 @@ impl RToolsApp {
             }
             GridAction::App(entry) => {
                 self.app_index.record_launch(&entry.id);
-                match entry.launch() {
-                    Ok(()) => {
-                        self.query.clear();
-                        self.clipboard_payload = None;
-                        self.apps_expanded = false;
-                        self.sel_row = 0;
-                        self.sel_col = 0;
-                        self.invalidate_grid();
-                        self.want_hide_window = true;
-                    }
-                    Err(e) => self.show_toast(e),
+                self.query.clear();
+                self.clipboard_payload = None;
+                self.apps_expanded = false;
+                self.sel_row = 0;
+                self.sel_col = 0;
+                self.invalidate_grid();
+                win_util::allow_set_foreground_any();
+                if let Some(hwnd) = self.main_hwnd {
+                    win_util::hide_hwnd_now(hwnd);
                 }
+                self.want_hide_window = true;
+                self.spawn_async_app_action(waker, move || entry.launch());
             }
             GridAction::OpenStore => {
                 self.enter_host_center(HostCenterTab::Store, waker);
@@ -2600,23 +2619,35 @@ impl RToolsApp {
                     self.show_toast(format!("已将「{title}」固定到超级面板"));
                 }
             }
-            TileContextAction::RevealLocation(entry) => match entry.reveal_location() {
-                Ok(()) => {
-                    self.want_hide_window = true;
-                }
-                Err(e) => self.show_toast(e),
-            },
-            TileContextAction::LaunchAsAdmin(entry) => {
-                self.app_index.record_launch(&entry.id);
-                match entry.launch_as_admin() {
-                    Ok(()) => {
-                        self.query.clear();
-                        self.clipboard_payload = None;
-                        self.apps_expanded = false;
-                        self.invalidate_grid();
-                        self.want_hide_window = true;
+            TileContextAction::RevealLocation(entry) => {
+                if !entry.supports_reveal_location() {
+                    self.show_toast("系统内置 UWP / URI 项无独立本地文件路径");
+                } else {
+                    win_util::allow_set_foreground_any();
+                    if let Some(hwnd) = self.main_hwnd {
+                        win_util::hide_hwnd_now(hwnd);
                     }
-                    Err(e) => self.show_toast(e),
+                    self.want_hide_window = true;
+                    self.spawn_async_app_action(None, move || entry.reveal_location());
+                }
+            }
+            TileContextAction::LaunchAsAdmin(entry) => {
+                if !entry.supports_admin_launch() {
+                    self.show_toast("此类型系统应用不支持以管理员身份单独启动");
+                } else {
+                    self.app_index.record_launch(&entry.id);
+                    self.query.clear();
+                    self.clipboard_payload = None;
+                    self.apps_expanded = false;
+                    self.sel_row = 0;
+                    self.sel_col = 0;
+                    self.invalidate_grid();
+                    win_util::allow_set_foreground_any();
+                    if let Some(hwnd) = self.main_hwnd {
+                        win_util::hide_hwnd_now(hwnd);
+                    }
+                    self.want_hide_window = true;
+                    self.spawn_async_app_action(None, move || entry.launch_as_admin());
                 }
             }
             TileContextAction::OpenPluginDetached {
@@ -4368,6 +4399,9 @@ impl App for RToolsApp {
                         .map(|d| d.window);
                     self.show_toast_in(host_dw, self.store_status.clone());
                 }
+                StoreBgEvent::LaunchError(e) => {
+                    self.show_toast(e);
+                }
             }
         }
 
@@ -4729,6 +4763,11 @@ impl App for RToolsApp {
                     Err(e) => self.show_toast(e),
                 }
             }
+        }
+
+        if self.want_hide_window {
+            self.hide_main_in_ui(ui);
+            return;
         }
 
         if !self.want_hide_window {
