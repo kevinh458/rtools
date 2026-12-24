@@ -1,8 +1,8 @@
 // Shared SDF brand mark renderer for RTools (used by both launcher-core runtime and launcher-app build.rs).
-// Design: Precision Tri-Ribbon Hexagonal Prism + Luminous Sapphire Spark Core
-// - Pure transparent background (no outer plate/box, strictly following app-icon-design)
-// - >=90% subject scale for crisp 16px..256px desktop/taskbar/floating-ball legibility
-// - 4x4 SSAA with analytical SDF edge smoothing, folded facet lighting & crisp negative-space channels
+// Design: Deep-Space Graphite Apple Squircle + Minimalist Rounded Pure-White "R"
+// - Continuous-curvature squircle with pure transparent corners (compatible with taskbar/tray & corner tests)
+// - Subtle top glass sheen, precision hairline rim highlight, soft glyph drop shadow & layered 78% white leg
+// - 4x4 SSAA with analytical Euclidean SDF edge smoothing for razor-sharp 16px..256px rendering
 
 #[allow(dead_code)]
 pub fn render_rtools_rgba(size: u32) -> Vec<u8> {
@@ -65,6 +65,29 @@ fn alpha_over(dst: (f32, f32, f32, f32), src: (f32, f32, f32, f32)) -> (f32, f32
     (out_r, out_g, out_b, out_a)
 }
 
+/// First-order Euclidean signed distance to a superellipse (Apple squircle) centered at origin.
+#[inline]
+fn sd_squircle(cx: f32, cy: f32, radius: f32, p: f32) -> f32 {
+    let ax = cx.abs() / radius;
+    let ay = cy.abs() / radius;
+    let v = ax.powf(p) + ay.powf(p);
+    if v < 1e-12 {
+        return -radius;
+    }
+    let grad_mag = (ax.powf(2.0 * p - 2.0) + ay.powf(2.0 * p - 2.0)).sqrt().max(1e-6);
+    radius * (v - v.powf(1.0 - 1.0 / p)) / grad_mag
+}
+
+/// Exact signed distance to an axis-aligned rounded box centered at `(cx, cy)` with half-extents `(hx, hy)`.
+#[inline]
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    let out_d = qx.max(0.0).hypot(qy.max(0.0));
+    let in_d = qx.max(qy).min(0.0);
+    out_d + in_d - r
+}
+
 /// Signed distance to a convex polygon rounded by `r`.
 #[inline]
 fn sd_rounded_polygon(px: f32, py: f32, pts: &[(f32, f32)], r: f32) -> f32 {
@@ -100,148 +123,154 @@ fn sd_rounded_polygon(px: f32, py: f32, pts: &[(f32, f32)], r: f32) -> f32 {
     s * d.sqrt() - r
 }
 
-/// Signed distance to a crisp 4-pointed diamond spark centered at origin.
+/// Pure-white minimalist rounded "R" stem + upper bowl with clean D counter cutout (256px normalized).
 #[inline]
-fn sd_four_point_spark(px: f32, py: f32, radius: f32) -> f32 {
-    let ax = px.abs() / radius;
-    let ay = py.abs() / radius;
-    let p = 0.80f32;
-    let v = ax.powf(p) + ay.powf(p);
-    (v - 1.0) * radius * 0.56
+fn sd_r_body(nx: f32, ny: f32) -> f32 {
+    const INV: f32 = 1.0 / 256.0;
+    // Left vertical stem: x in [70..106], y in [64..198], rounded corners r=12
+    let d_stem = sd_rounded_box(
+        nx,
+        ny,
+        88.0 * INV,
+        131.0 * INV,
+        18.0 * INV,
+        67.0 * INV,
+        12.0 * INV,
+    );
+    // Upper arch connecting bar: x in [82..145], y in [64..158] (overlaps stem cleanly)
+    let d_bar = sd_rounded_box(
+        nx,
+        ny,
+        113.5 * INV,
+        111.0 * INV,
+        31.5 * INV,
+        47.0 * INV,
+        0.0,
+    );
+    // Upper bowl semicircular right end: center (145, 111), radius 47 -> reaches x=192, y in [64..158]
+    let d_bowl_cap = (nx - 145.0 * INV).hypot(ny - 111.0 * INV) - 47.0 * INV;
+    let d_outer = d_stem.min(d_bar).min(d_bowl_cap);
+
+    // Inner counter D-hole: x in [106..136], y in [96..128] + right semicircle (136, 112, r=16)
+    let d_hole_rect = sd_rounded_box(
+        nx,
+        ny,
+        121.0 * INV,
+        112.0 * INV,
+        15.0 * INV,
+        16.0 * INV,
+        0.0,
+    );
+    let d_hole_cap = (nx - 136.0 * INV).hypot(ny - 112.0 * INV) - 16.0 * INV;
+    let d_hole = d_hole_rect.min(d_hole_cap);
+
+    d_outer.max(-d_hole)
 }
 
-/// Evaluates one of 3 symmetric interlocking L-ribbons forming a bold upright hexagonal prism.
-/// Each ribbon spans one top-right edge + half-bent wing with clean uniform width and zero sharp slivers.
+/// Layered soft-white diagonal rounded leg of "R" (256px normalized).
 #[inline]
-fn eval_ribbon(lx: f32, ly: f32) -> (f32, f32, f32) {
-    // Upright hexagon outer vertices (R = 0.425):
-    //   V_top   = (0.000, -0.425)
-    //   V_tr    = (0.368, -0.2125)
-    //   V_br    = (0.368,  0.2125)
-    // Ribbon consists of two smooth-joined convex quads (upper facet + descending wing facet)
-    // forming a sculptural folded boomerang around the 120° sector:
-    const UPPER_FACET: [(f32, f32); 4] = [
-        (-0.015, -0.372), // crisp rounded start cleanly separated from previous ribbon
-        (0.030, -0.402),  // top apex
-        (0.354, -0.214),  // outer top-right peak
-        (0.158, -0.130),  // inner fold hinge
+fn sd_r_leg(nx: f32, ny: f32) -> f32 {
+    const INV: f32 = 1.0 / 256.0;
+    const LEG_PTS: [(f32, f32); 4] = [
+        (130.0 * INV, 151.0 * INV),
+        (158.0 * INV, 151.0 * INV),
+        (185.0 * INV, 190.0 * INV),
+        (157.0 * INV, 190.0 * INV),
     ];
-    const WING_FACET: [(f32, f32); 4] = [
-        (0.158, -0.130),  // inner fold hinge
-        (0.354, -0.214),  // outer top-right peak
-        (0.354, 0.048),   // lower-right outer tip (clean uniform gap before next ribbon)
-        (0.168, -0.018),  // lower-right inner tip
-    ];
-
-    let d1 = sd_rounded_polygon(lx, ly, &UPPER_FACET, 0.042);
-    let d2 = sd_rounded_polygon(lx, ly, &WING_FACET, 0.042);
-    // Smooth union (k = 0.016) so the two facets join seamlessly with a crisp geometric crease
-    let k = 0.016f32;
-    let h = (k - (d1 - d2).abs()).max(0.0) / k;
-    let d_union = d1.min(d2) - h * h * k * 0.25;
-
-    // Gradient parameter along the ribbon from top-left shoulder (0.0) to lower-right tip (1.0)
-    let t_along = (((lx + 0.02) * 0.55 + (ly + 0.40) * 0.85) / 0.56).clamp(0.0, 1.0);
-    // Facet discriminator: <0 on upper sun-lit facet, >0 on right wing facet (creates real 3D origami crease!)
-    // Crease line runs from hinge (0.158, -0.130) to peak (0.354, -0.214)
-    let dx = 0.354 - 0.158;
-    let dy = -0.214 - (-0.130);
-    let cross = (lx - 0.158) * dy - (ly - (-0.130)) * dx;
-    let facet_blend = (-cross / 0.012).clamp(-1.0, 1.0);
-    (d_union, t_along, facet_blend)
-}
-
-#[inline]
-fn rotate_ccw(x: f32, y: f32, cos_a: f32, sin_a: f32) -> (f32, f32) {
-    (x * cos_a - y * sin_a, x * sin_a + y * cos_a)
+    sd_rounded_polygon(nx, ny, &LEG_PTS, 8.0 * INV)
 }
 
 fn shade_rtools_mark(nx: f32, ny: f32, aa_eps: f32) -> (f32, f32, f32, f32) {
     let cx = nx - 0.5;
     let cy = ny - 0.5;
-    let mut col = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
 
-    // 3 upright symmetric ribbons at 0°, 120°, 240°
-    // Exact sin/cos for 0°, -120°, -240°
-    const ROT: [(f32, f32); 3] = [
-        (1.0, 0.0),               // 0°   (Top-Right: Sapphire -> Sky)
-        (-0.5, -0.8660254),       // -120° (Bottom: Cyan -> Emerald)
-        (-0.5, 0.8660254),        // -240° (Top-Left: Violet -> Indigo)
-    ];
+    // 1. Continuous-curvature Apple Squircle base (radius 118/256, pure transparent corners)
+    let d_base = sd_squircle(cx, cy, 118.0 / 256.0, 3.65);
+    let base_alpha = smoothstep_edge(d_base, aa_eps);
+    if base_alpha <= 0.001 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
 
-    // Vibrant high-contrast palette that pops on both dark & light desktops/floating balls
-    const PALETTE: [((f32, f32, f32), (f32, f32, f32)); 3] = [
-        // Ribbon 0 (Top-Right): Electric Cobalt (#2563EB) -> Luminous Sky (#38BDF8)
-        ((37.0, 99.0, 235.0), (56.0, 189.0, 248.0)),
-        // Ribbon 1 (Bottom): Vivid Cyan (#0891B2) -> Fresh Emerald (#10B981)
-        ((8.0, 165.0, 198.0), (16.0, 198.0, 138.0)),
-        // Ribbon 2 (Left): Royal Violet (#7C3AED) -> Deep Indigo (#4338CA)
-        ((139.0, 92.0, 246.0), (67.0, 56.0, 202.0)),
-    ];
+    // Deep-Space Graphite diagonal gradient: (15%, 0%) -> (85%, 100%)
+    // #475569 (71, 85, 105) -> #1E293B (30, 41, 59) at 52% -> #0B1120 (11, 17, 32)
+    let t_grad = (((nx - 0.15) * 0.70 + ny * 1.00) / (0.70 * 0.70 + 1.0)).clamp(0.0, 1.0);
+    let (mut r, mut g, mut b) = if t_grad < 0.52 {
+        let u = t_grad / 0.52;
+        (
+            71.0 + (30.0 - 71.0) * u,
+            85.0 + (41.0 - 85.0) * u,
+            105.0 + (59.0 - 105.0) * u,
+        )
+    } else {
+        let u = (t_grad - 0.52) / 0.48;
+        (
+            30.0 + (11.0 - 30.0) * u,
+            41.0 + (17.0 - 41.0) * u,
+            59.0 + (32.0 - 59.0) * u,
+        )
+    };
 
-    for i in 0..3 {
-        let (ca, sa) = ROT[i];
-        let (lx, ly) = rotate_ccw(cx, cy, ca, sa);
-        let (d, t_along, facet) = eval_ribbon(lx, ly);
-        let alpha = smoothstep_edge(d, aa_eps);
-        if alpha > 0.001 {
-            let (c0, c1) = PALETTE[i];
-            let mut r = c0.0 + (c1.0 - c0.0) * t_along;
-            let mut g = c0.1 + (c1.1 - c0.1) * t_along;
-            let mut b = c0.2 + (c1.2 - c0.2) * t_along;
+    // 2. Subtle top glass sheen ellipse clipped to squircle
+    let ex = (nx - 0.5) / (122.0 / 256.0);
+    let ey = (ny - (38.0 / 256.0)) / (74.0 / 256.0);
+    let e_dist = ex * ex + ey * ey;
+    if e_dist < 1.0 {
+        let sheen_fade = (1.0 - (ny / 0.62)).clamp(0.0, 1.0);
+        let soft_edge = (1.0 - e_dist).sqrt();
+        let sheen_a = 0.22 * sheen_fade * soft_edge;
+        r += (255.0 - r) * sheen_a;
+        g += (255.0 - g) * sheen_a;
+        b += (255.0 - b) * sheen_a;
+    }
 
-            // Origami 2-facet 3D shading across the fold line
-            if facet < 0.0 {
-                // Upper facet catches cool ambient highlight
-                let lift = (-facet) * 0.16;
-                r += (248.0 - r) * lift;
-                g += (252.0 - g) * lift;
-                b += (255.0 - b) * lift;
+    // 3. Precision hairline inner rim highlight (smooth continuous top-light to bottom-shade)
+    let rim_w = 3.0 / 256.0;
+    if d_base > -rim_w - aa_eps {
+        let rim_inner = 1.0 - smoothstep_edge(d_base + rim_w, aa_eps);
+        if rim_inner > 0.001 {
+            if ny < 0.58 {
+                let u = (1.0 - ny / 0.58).clamp(0.0, 1.0);
+                let rim_a = 0.36 * u * u * rim_inner;
+                r += (255.0 - r) * rim_a;
+                g += (255.0 - g) * rim_a;
+                b += (255.0 - b) * rim_a;
             } else {
-                // Descending wing facet has crisp sculpted depth
-                let shade = facet * 0.14;
-                r *= 1.0 - shade;
-                g *= 1.0 - shade;
-                b *= 1.0 - shade;
+                let u = ((ny - 0.58) / 0.42).clamp(0.0, 1.0);
+                let rim_a = 0.18 * u * u * rim_inner;
+                r *= 1.0 - rim_a;
+                g *= 1.0 - rim_a;
+                b *= 1.0 - rim_a;
             }
-
-            // Soft specular rim near outer edges
-            let rim = (1.0 - ((-d).max(0.0) / 0.026).clamp(0.0, 1.0)) * 0.14;
-            r += (255.0 - r) * rim;
-            g += (255.0 - g) * rim;
-            b += (255.0 - b) * rim;
-
-            col = alpha_over(col, (r, g, b, alpha));
         }
     }
 
-    // Center Precision Launch Spark (bold saturated jewel spark so it pops equally on light AND dark!)
-    let d_spark = sd_four_point_spark(cx, cy, 0.142);
-    let a_spark = smoothstep_edge(d_spark, aa_eps);
-    if a_spark > 0.001 {
-        let rad = (cx.hypot(cy) / 0.142).clamp(0.0, 1.0);
-        // Core: crisp electric sky-white -> Mid: vivid sapphire (#2563EB) -> Tips: deep indigo (#3730A3)
-        let (r, g, b) = if rad < 0.42 {
-            let u = rad / 0.42;
-            (
-                238.0 - 158.0 * u,
-                248.0 - 95.0 * u,
-                255.0 - 5.0 * u,
-            )
-        } else {
-            let u = (rad - 0.42) / 0.58;
-            (
-                80.0 - 38.0 * u,
-                153.0 - 88.0 * u,
-                250.0 - 38.0 * u,
-            )
-        };
-        // Directional top-left highlight facet on the diamond star
-        let diag_shine = (((-cx - cy) / 0.22).clamp(0.0, 1.0)) * 0.22;
-        let r = r + (255.0 - r) * diag_shine;
-        let g = g + (255.0 - g) * diag_shine;
-        let b = b + (255.0 - b) * diag_shine;
-        col = alpha_over(col, (r, g, b, a_spark));
+    let mut col = (r, g, b, base_alpha);
+
+    // 4. Soft drop shadow beneath the white "R" glyph (offset +6px downward)
+    let sy = ny - (6.0 / 256.0);
+    let d_shadow = sd_r_body(nx, sy).min(sd_r_leg(nx, sy));
+    let shadow_a = if d_shadow < 0.055 {
+        let falloff = (-d_shadow.max(0.0) / 0.022).exp();
+        0.22 * falloff * base_alpha
+    } else {
+        0.0
+    };
+    if shadow_a > 0.001 {
+        col = alpha_over(col, (0.0, 0.0, 0.0, shadow_a));
+    }
+
+    // 5. Layered soft-white diagonal leg (78% opacity, rendered behind/joined cleanly with pure-white body)
+    let d_leg = sd_r_leg(nx, ny);
+    let a_leg = smoothstep_edge(d_leg, aa_eps) * 0.78 * base_alpha;
+    if a_leg > 0.001 {
+        col = alpha_over(col, (255.0, 255.0, 255.0, a_leg));
+    }
+
+    // 6. Crisp pure-white rounded "R" stem + upper bowl on top
+    let d_body = sd_r_body(nx, ny);
+    let a_body = smoothstep_edge(d_body, aa_eps) * base_alpha;
+    if a_body > 0.001 {
+        col = alpha_over(col, (255.0, 255.0, 255.0, a_body));
     }
 
     col
